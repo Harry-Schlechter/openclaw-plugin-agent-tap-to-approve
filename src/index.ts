@@ -1,0 +1,282 @@
+// agent-tap-to-approve OpenClaw plugin: gate specific tool calls (optionally by domain) behind
+// a real human's approval. Three tiers, configured per rule:
+//   - blocked:  never allowed, no override.
+//   - gated:    needs approval via OpenClaw's own requireApproval flow (whatever surface your
+//               host uses -- chat, CLI, etc). Fine for most things; NOT a defense against a
+//               hijacked agent/chat channel, since that channel can answer its own prompt.
+//   - ironclad: needs a real human to tap a push notification on their phone, via
+//               agent-tap-to-approve, on a channel the agent process itself never touches --
+//               the real point of this whole plugin. Use this for anything where "the agent
+//               could technically forge its own approval" is an unacceptable risk (financial
+//               sites, real purchases, irreversible account actions).
+//
+// Gate coverage is only as good as the rules you write: this plugin protects exactly the tool
+// names you list, nothing else. If a gated capability is also reachable through another tool
+// (e.g. a raw exec/curl call reaching the same site a "browser" rule protects), write a rule for
+// that tool too -- see the README's "gate every path" note.
+import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import fs from "node:fs";
+import path from "node:path";
+import { RequestStore } from "agent-tap-to-approve/dist/requests.js";
+import { publishApprovalRequest, publishConfirmation } from "agent-tap-to-approve/dist/ntfy.js";
+import { startCallbackServer } from "agent-tap-to-approve/dist/callbackServer.js";
+import { generateSigningKeyPair, randomToken } from "agent-tap-to-approve/dist/crypto.js";
+
+type Tier = "gated" | "ironclad" | "blocked";
+
+interface Rule {
+  tool: string;
+  tier: Tier;
+  domains?: string[];
+  blockCommandPattern?: string;
+}
+
+interface IroncladConfig {
+  ntfyTopic?: string;
+  ntfyBaseUrl?: string;
+  callbackPort?: number;
+  callbackBaseUrl?: string;
+  timeoutMs?: number;
+  keysPath?: string;
+}
+
+interface PluginConfig {
+  logPath?: string;
+  approvalWindowMinutes?: number;
+  ironclad?: IroncladConfig;
+  rules?: Rule[];
+}
+
+const IRONCLAD_RETRY_SECONDS = 5;
+
+const hostOf = (u: string): string | null => {
+  try {
+    const url = new URL(u.includes("://") ? u : `https://${u}`);
+    return url.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+};
+const normDomain = (d: string) => d.trim().toLowerCase().replace(/^\*?\.?/, "");
+const matchDomain = (host: string, list: string[]) => list.find((d) => host === normDomain(d) || host.endsWith(`.${normDomain(d)}`));
+
+function urlsInParams(v: unknown, out: string[] = [], depth = 0): string[] {
+  if (depth > 4 || v == null) return out;
+  if (typeof v === "string") {
+    if (/^(https?:\/\/|www\.)/i.test(v.trim())) out.push(v.trim());
+  } else if (Array.isArray(v)) v.forEach((x) => urlsInParams(x, out, depth + 1));
+  else if (typeof v === "object") Object.values(v as object).forEach((x) => urlsInParams(x, out, depth + 1));
+  return out;
+}
+
+type IroncladPending = { id: string; result?: "approved" | "denied"; createdAt: number };
+
+export default definePluginEntry({
+  id: "agent-tap-to-approve",
+  name: "Agent Tap to Approve",
+  description: "Gate specific tool calls (optionally by domain) behind a real human tapping a push notification on their phone.",
+  register(api: any) {
+    const cfg = (api.pluginConfig ?? {}) as PluginConfig;
+    const dataDir = typeof api.dataDir === "function" ? api.dataDir() : (api.dataDir ?? process.cwd());
+    const logPath = cfg.logPath || path.join(dataDir, "agent-tap-to-approve.log");
+    const log = (m: string) => {
+      try {
+        const ts = new Date().toISOString();
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        fs.appendFileSync(logPath, `${ts} ${m}\n`);
+      } catch {}
+    };
+
+    const rules: Rule[] = Array.isArray(cfg.rules) ? cfg.rules : [];
+    const grants = new Map<string, number>(); // `${session}|${tool}|${matched}` -> expiry ms
+    const approvalWindowMinutes = Number(cfg.approvalWindowMinutes) > 0 ? Number(cfg.approvalWindowMinutes) : 30;
+
+    // --- ironclad setup (only matters if at least one rule uses tier "ironclad") ---
+    const ic = cfg.ironclad ?? {};
+    const ironcladKeysPath = ic.keysPath || path.join(dataDir, ".ironclad-keys.json");
+    const ironcladPort = Number(ic.callbackPort) > 0 ? Number(ic.callbackPort) : 8788;
+    const ironcladCallbackBaseUrl = ic.callbackBaseUrl || `http://127.0.0.1:${ironcladPort}`;
+    const ironcladNtfyTopic = ic.ntfyTopic || "";
+    const ironcladNtfyBaseUrl = ic.ntfyBaseUrl || "https://ntfy.sh";
+    const ironcladTimeoutMs = Number(ic.timeoutMs) > 0 ? Number(ic.timeoutMs) : 10 * 60_000;
+
+    function loadOrCreateIroncladKeys(): { serverSecret: Buffer; privateKeyPem: string } {
+      try {
+        const j = JSON.parse(fs.readFileSync(ironcladKeysPath, "utf8"));
+        return { serverSecret: Buffer.from(j.serverSecret, "base64url"), privateKeyPem: j.privateKeyPem };
+      } catch {
+        const { privateKeyPem, publicKeyPem } = generateSigningKeyPair();
+        const serverSecret = randomToken(32);
+        fs.mkdirSync(path.dirname(ironcladKeysPath), { recursive: true });
+        fs.writeFileSync(ironcladKeysPath, JSON.stringify({ serverSecret, privateKeyPem, publicKeyPem }, null, 2), { mode: 0o600 });
+        return { serverSecret: Buffer.from(serverSecret, "base64url"), privateKeyPem };
+      }
+    }
+
+    const ironcladKeys = loadOrCreateIroncladKeys();
+    const ironcladStore = new RequestStore(ironcladKeys.serverSecret, ironcladKeys.privateKeyPem);
+    const pendingIronclad = new Map<string, IroncladPending>();
+
+    const hasIroncladRule = rules.some((r) => r.tier === "ironclad");
+    if (hasIroncladRule) {
+      try {
+        const callbackServer = startCallbackServer(ironcladStore, ironcladPort);
+        log(`ironclad callback server listening on ${ironcladPort}`);
+        api.lifecycle?.onDispose?.(() => {
+          callbackServer.close();
+          log("ironclad callback server closed (plugin dispose)");
+        });
+      } catch (e) {
+        log(`ironclad callback server FAILED to start: ${String(e).slice(0, 200)} -- ironclad rules will fail closed`);
+      }
+    }
+
+    function startIroncladRequest(key: string, label: string, action: string, detail: string): IroncladPending {
+      const actionPayload = { label, action, detail, at: new Date().toISOString() };
+      const { id, approveToken, denyToken, wait } = ironcladStore.create(actionPayload, ironcladTimeoutMs);
+      const pending: IroncladPending = { id, createdAt: Date.now() };
+      pendingIronclad.set(key, pending);
+
+      const approveUrl = `${ironcladCallbackBaseUrl}/resolve/${id}/${encodeURIComponent(approveToken)}`;
+      const denyUrl = `${ironcladCallbackBaseUrl}/resolve/${id}/${encodeURIComponent(denyToken)}`;
+
+      (async () => {
+        try {
+          await publishApprovalRequest(
+            { baseUrl: ironcladNtfyBaseUrl, topic: ironcladNtfyTopic },
+            {
+              title: `Ironclad: ${label}`,
+              message: `Agent wants to ${action || "do something"} on ${label}${detail ? ` (${detail})` : ""}. Tap to approve or deny.`,
+              approveUrl,
+              denyUrl,
+            },
+          );
+          log(`IRONCLAD ASK ${label} action=${action} id=${id}`);
+        } catch (e) {
+          log(`IRONCLAD DENY ${label}: push publish failed, failing closed: ${String(e).slice(0, 200)}`);
+          pending.result = "denied";
+          return;
+        }
+        const { decision } = await wait();
+        log(`IRONCLAD RESOLVED ${label} id=${id} -> ${decision}`);
+        pending.result = decision;
+        publishConfirmation(
+          { baseUrl: ironcladNtfyBaseUrl, topic: ironcladNtfyTopic },
+          { title: decision === "approved" ? "Approved ✅" : "Denied ❌", message: `${label}: ${action || "tool use"}${detail ? ` (${detail})` : ""}` },
+        ).catch((e) => log(`IRONCLAD confirmation push failed (non-fatal): ${String(e).slice(0, 150)}`));
+      })();
+
+      return pending;
+    }
+
+    function checkIroncladPresence(sessionKey: string, label: string, action: string, detail: string): "approved" | "denied" | "pending" {
+      if (!ironcladNtfyTopic) {
+        log(`IRONCLAD DENY ${label}: ironclad.ntfyTopic not configured, failing closed`);
+        return "denied";
+      }
+      const key = `${sessionKey}|${label}`;
+      const existing = pendingIronclad.get(key);
+      if (existing) {
+        if (existing.result === "approved") {
+          pendingIronclad.delete(key); // single-use: consumed by this call, next action re-asks
+          return "approved";
+        }
+        if (existing.result === "denied") {
+          pendingIronclad.delete(key);
+          return "denied";
+        }
+        if (Date.now() - existing.createdAt > ironcladTimeoutMs) {
+          pendingIronclad.delete(key); // defensive fallback; the background wait() should already have settled this
+          return "denied";
+        }
+        return "pending";
+      }
+      startIroncladRequest(key, label, action, detail);
+      return "pending";
+    }
+
+    // --- the hook itself, one registration per distinct tool name mentioned in rules ---
+    const toolNames = Array.from(new Set(rules.map((r) => r.tool)));
+    if (toolNames.length === 0) {
+      log("no rules configured -- plugin loaded but gates nothing");
+      return;
+    }
+
+    api.on(
+      "before_tool_call",
+      async (event: any, ctx: any) => {
+        const toolRules = rules.filter((r) => r.tool === event.tool);
+        if (toolRules.length === 0) return;
+        const p = (event.params || {}) as Record<string, unknown>;
+        const sessionKey = String(ctx.sessionKey || "?");
+
+        for (const rule of toolRules) {
+          let matchedLabel: string | null = null;
+
+          if (rule.domains && rule.domains.length) {
+            const hosts = new Set<string>();
+            for (const u of urlsInParams(p)) {
+              const h = hostOf(u);
+              if (h) hosts.add(h);
+            }
+            for (const h of hosts) {
+              const m = matchDomain(h, rule.domains);
+              if (m) {
+                matchedLabel = m;
+                break;
+              }
+            }
+            if (!matchedLabel) continue; // this rule's domain list didn't match this call
+          } else if (rule.blockCommandPattern) {
+            const cmd = String(p.command || "");
+            if (!new RegExp(rule.blockCommandPattern).test(cmd)) continue;
+            matchedLabel = rule.tool;
+          } else {
+            matchedLabel = rule.tool; // unconditional: every call to this tool matches
+          }
+
+          const action = String(p.action || event.tool);
+          const detail = String(p.url || p.command || p.targetId || "").slice(0, 120);
+
+          if (rule.tier === "blocked") {
+            log(`BLOCK ${matchedLabel} tool=${event.tool} action=${action}`);
+            return { block: true, blockReason: `${matchedLabel} is on the blocked list for ${event.tool}. This cannot be overridden.` };
+          }
+
+          if (rule.tier === "ironclad") {
+            const status = checkIroncladPresence(sessionKey, matchedLabel, action, detail);
+            if (status === "pending") {
+              return {
+                block: true,
+                blockReason: `${matchedLabel} requires ironclad approval (a tap on the operator's phone). Waiting for it now -- retry this same action again in about ${IRONCLAD_RETRY_SECONDS} seconds. Do not treat this as a failure; keep retrying until it resolves or the timeout passes.`,
+              };
+            }
+            if (status === "denied") {
+              return { block: true, blockReason: `${matchedLabel} requires ironclad approval (a tap on the operator's phone), which was denied or not received in time. Do not retry; report that it was denied.` };
+            }
+            return; // approved: single-use, falls through to let this one call proceed
+          }
+
+          // tier === "gated"
+          const grantKey = `${sessionKey}|${event.tool}|${matchedLabel}`;
+          if ((grants.get(grantKey) || 0) > Date.now()) return; // approved window still open
+          log(`ASK ${matchedLabel} tool=${event.tool} action=${action}`);
+          return {
+            requireApproval: {
+              title: `${event.tool}: ${matchedLabel}`,
+              description: `Agent wants to ${action} on ${matchedLabel}${detail ? ` (${detail})` : ""}. Approving lets it use ${matchedLabel} for ${approvalWindowMinutes} minutes in this session.`,
+              severity: "warning" as const,
+              timeoutMs: 10 * 60_000,
+              allowedDecisions: ["allow-once", "deny"] as Array<"allow-once" | "deny">,
+              onResolution: (d: string) => {
+                log(`RESOLVED ${matchedLabel} -> ${d}`);
+                if (d === "allow-once") grants.set(grantKey, Date.now() + approvalWindowMinutes * 60_000);
+              },
+            },
+          };
+        }
+      },
+      { matcher: toolNames, priority: 100 },
+    );
+  },
+});

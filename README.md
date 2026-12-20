@@ -1,0 +1,80 @@
+# openclaw-plugin-agent-tap-to-approve
+
+An [OpenClaw](https://openclaw.ai) plugin that gates specific tool calls — optionally scoped by
+domain or command pattern — behind real human approval, before the agent is allowed to proceed.
+
+It's the OpenClaw adapter for [`agent-tap-to-approve`](https://github.com/harryschlechter/agent-tap-to-approve):
+the library that does the actual work (signed, single-use approval requests delivered as a push
+notification to your phone). This package is just the glue that speaks OpenClaw's plugin contract
+— registering a `before_tool_call` hook, reading your config, and translating "OpenClaw is about
+to run tool X against domain Y" into a call into that library.
+
+## Why a separate tier from OpenClaw's own approvals
+
+OpenClaw already has a `requireApproval` flow. This plugin gives you **two** tiers on top of
+"blocked" (never allowed, no override):
+
+- **`gated`** — uses OpenClaw's own approval flow, whatever surface your host uses (chat, CLI,
+  etc). Fine for most things. Not a defense against a hijacked agent or compromised chat channel,
+  since that same channel can answer its own prompt.
+- **`ironclad`** — needs a real human to tap a push notification on their phone, via
+  `agent-tap-to-approve`, on a channel the agent process itself never touches. Use this for
+  anything where "the agent could technically forge its own approval" is an unacceptable risk —
+  financial sites, real purchases, irreversible account actions.
+
+## Install
+
+```bash
+npm install agent-tap-to-approve openclaw-plugin-agent-tap-to-approve
+openclaw plugins install --link ./node_modules/openclaw-plugin-agent-tap-to-approve
+openclaw plugins enable agent-tap-to-approve
+```
+
+## Configure
+
+Add to your OpenClaw config:
+
+```json
+{
+  "plugins": {
+    "agent-tap-to-approve": {
+      "ironclad": {
+        "ntfyTopic": "yourname-agent-ironclad-x7k2",
+        "callbackBaseUrl": "http://100.x.x.x:8788"
+      },
+      "rules": [
+        { "tool": "browser", "tier": "ironclad", "domains": ["chase.com", "citi.com", "venmo.com"] },
+        { "tool": "browser", "tier": "gated", "domains": ["amazon.com", "airbnb.com", "expedia.com"] },
+        { "tool": "exec", "tier": "gated", "blockCommandPattern": "rm -rf|sudo " }
+      ]
+    }
+  }
+}
+```
+
+See [`openclaw.plugin.json`](openclaw.plugin.json) for the full config schema, including ntfy/callback
+server options and the `approvalWindowMinutes` setting for the `gated` tier.
+
+## Gate every path, not just the one you thought of first
+
+Coverage is only as good as the rules you write. This plugin protects exactly the tool names you
+list — nothing else. If a gated capability is also reachable through another tool (e.g. a raw
+`exec`/`curl` call reaching the same site a `browser` rule protects), write a rule for that tool
+too.
+
+## Development
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+Depends on `agent-tap-to-approve` (the core library) and the real `openclaw` package for plugin
+SDK types at build time — `openclaw` requires Node ≥24.16 or ≥26.1 to *run*, but only needs to
+resolve for `tsc` here, so `npm install --ignore-scripts` works around that engine check if your
+local Node is older.
+
+## License
+
+MIT

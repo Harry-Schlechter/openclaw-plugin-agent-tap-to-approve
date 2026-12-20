@@ -1,0 +1,62 @@
+{
+  "id": "agent-tap-to-approve",
+  "name": "Agent Tap to Approve",
+  "description": "Gate specific tool calls (optionally by domain) behind a real human tapping a push notification on their phone. The agent cannot approve its own gated actions -- approval requires a tap on a channel the agent process never touches.",
+  "version": "1.0.0",
+  "categories": ["security"],
+  "activation": { "onStartup": true },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "logPath": {
+        "type": "string",
+        "description": "File to append gate decisions/approvals to. Defaults to a file under the plugin's own data directory."
+      },
+      "ironclad": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Settings for the 'ironclad' tier: a real human tap on a phone, via agent-tap-to-approve, outside the agent's own tool-call loop entirely. Only needed if any rule below uses tier \"ironclad\".",
+        "properties": {
+          "ntfyTopic": { "type": "string", "description": "ntfy.sh topic to publish ironclad approval requests to." },
+          "ntfyBaseUrl": { "type": "string", "default": "https://ntfy.sh", "description": "Set this if self-hosting ntfy." },
+          "callbackPort": { "type": "number", "default": 8788, "description": "Port the ironclad callback server listens on." },
+          "callbackBaseUrl": { "type": "string", "description": "Base URL the phone can reach for the callback server, e.g. http://100.x.x.x:8788. Required if ironclad is used." },
+          "timeoutMs": { "type": "number", "default": 600000, "description": "How long to wait for a tap before auto-denying an ironclad request." },
+          "keysPath": { "type": "string", "description": "Where to persist the ironclad signing keypair + HMAC secret. Defaults to a file under the plugin's own data directory. Keep this outside anything the gated agent itself can read." }
+        }
+      },
+      "approvalWindowMinutes": {
+        "type": "number",
+        "default": 30,
+        "description": "For the 'gated' tier: how long a single approval covers repeated matching calls in the same session, before the agent must ask again."
+      },
+      "rules": {
+        "type": "array",
+        "description": "One entry per tool you want this plugin to gate. A tool call is checked against rules in order; the first matching rule applies.",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "tier"],
+          "properties": {
+            "tool": { "type": "string", "description": "Exact tool name to match, e.g. \"browser\" or \"exec\"." },
+            "tier": {
+              "type": "string",
+              "enum": ["gated", "ironclad", "blocked"],
+              "description": "blocked: never allowed. gated: needs approval via OpenClaw's normal requireApproval flow (whatever surface your host uses -- chat, CLI, etc). ironclad: needs a real phone tap via agent-tap-to-approve, independent of any chat/approval surface."
+            },
+            "domains": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "If set, this rule only applies when a URL found in the tool call's params or current browser tab matches one of these domains (subdomains match too). If omitted, the rule applies to every call to this tool name, unconditionally."
+            },
+            "blockCommandPattern": {
+              "type": "string",
+              "description": "For tools with no URL concept (e.g. \"exec\"): a regex (as a string) checked against the tool call's \"command\" param. Matching calls are handled per this rule's tier. Ignored if \"domains\" is set."
+            }
+          }
+        }
+      }
+    }
+  }
+}
