@@ -205,7 +205,7 @@ export default definePluginEntry({
     api.on(
       "before_tool_call",
       async (event: any, ctx: any) => {
-        const toolRules = rules.filter((r) => r.tool === event.tool);
+        const toolRules = rules.filter((r) => r.tool === event.toolName);
         if (toolRules.length === 0) return;
         const p = (event.params || {}) as Record<string, unknown>;
         const sessionKey = String(ctx.sessionKey || "?");
@@ -235,12 +235,12 @@ export default definePluginEntry({
             matchedLabel = rule.tool; // unconditional: every call to this tool matches
           }
 
-          const action = String(p.action || event.tool);
+          const action = String(p.action || event.toolName);
           const detail = String(p.url || p.command || p.targetId || "").slice(0, 120);
 
           if (rule.tier === "blocked") {
-            log(`BLOCK ${matchedLabel} tool=${event.tool} action=${action}`);
-            return { block: true, blockReason: `${matchedLabel} is on the blocked list for ${event.tool}. This cannot be overridden.` };
+            log(`BLOCK ${matchedLabel} tool=${event.toolName} action=${action}`);
+            return { block: true, blockReason: `${matchedLabel} is on the blocked list for ${event.toolName}. This cannot be overridden.` };
           }
 
           if (rule.tier === "ironclad") {
@@ -258,12 +258,12 @@ export default definePluginEntry({
           }
 
           // tier === "gated"
-          const grantKey = `${sessionKey}|${event.tool}|${matchedLabel}`;
+          const grantKey = `${sessionKey}|${event.toolName}|${matchedLabel}`;
           if ((grants.get(grantKey) || 0) > Date.now()) return; // approved window still open
-          log(`ASK ${matchedLabel} tool=${event.tool} action=${action}`);
+          log(`ASK ${matchedLabel} tool=${event.toolName} action=${action}`);
           return {
             requireApproval: {
-              title: `${event.tool}: ${matchedLabel}`,
+              title: `${event.toolName}: ${matchedLabel}`,
               description: `Agent wants to ${action} on ${matchedLabel}${detail ? ` (${detail})` : ""}. Approving lets it use ${matchedLabel} for ${approvalWindowMinutes} minutes in this session.`,
               severity: "warning" as const,
               timeoutMs: 10 * 60_000,

@@ -8,7 +8,7 @@
     "test": "node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "agent-tap-to-approve": "file:../agent-tap-to-approve"
+    "agent-tap-to-approve": "^0.2.0"
   },
   "peerDependencies": {
     "openclaw": ">=2026.12.11"
