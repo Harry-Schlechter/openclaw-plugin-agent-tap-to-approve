@@ -118,15 +118,25 @@ export default definePluginEntry({
     const pendingIronclad = new Map<string, IroncladPending>();
 
     const hasIroncladRule = rules.some((r) => r.tier === "ironclad");
+    let ironcladServerFailed = false;
     if (hasIroncladRule) {
       try {
         const callbackServer = startCallbackServer(ironcladStore, ironcladPort);
-        log(`ironclad callback server listening on ${ironcladPort}`);
+        // Binding a port is async even though .listen() returns synchronously -- a conflict
+        // (EADDRINUSE, EACCES, ...) surfaces later as an 'error' event, not a throw here. Without
+        // this listener Node treats it as uncaught and crashes the whole process (register() must
+        // stay synchronous per the plugin SDK, so this can't simply be awaited instead).
+        callbackServer.on("error", (e) => {
+          ironcladServerFailed = true;
+          log(`ironclad callback server error on port ${ironcladPort}: ${String(e).slice(0, 200)} -- ironclad rules will fail closed`);
+        });
+        callbackServer.once("listening", () => log(`ironclad callback server listening on ${ironcladPort}`));
         api.lifecycle?.onDispose?.(() => {
           callbackServer.close();
           log("ironclad callback server closed (plugin dispose)");
         });
       } catch (e) {
+        ironcladServerFailed = true;
         log(`ironclad callback server FAILED to start: ${String(e).slice(0, 200)} -- ironclad rules will fail closed`);
       }
     }
@@ -172,6 +182,10 @@ export default definePluginEntry({
     function checkIroncladPresence(sessionKey: string, label: string, action: string, detail: string): "approved" | "denied" | "pending" {
       if (!ironcladNtfyTopic) {
         log(`IRONCLAD DENY ${label}: ironclad.ntfyTopic not configured, failing closed`);
+        return "denied";
+      }
+      if (ironcladServerFailed) {
+        log(`IRONCLAD DENY ${label}: callback server is down, failing closed`);
         return "denied";
       }
       const key = `${sessionKey}|${label}`;
