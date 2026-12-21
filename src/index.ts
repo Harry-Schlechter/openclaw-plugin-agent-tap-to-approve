@@ -49,7 +49,7 @@ interface PluginConfig {
 
 const IRONCLAD_RETRY_SECONDS = 5;
 
-const hostOf = (u: string): string | null => {
+export const hostOf = (u: string): string | null => {
   try {
     const url = new URL(u.includes("://") ? u : `https://${u}`);
     return url.hostname.toLowerCase();
@@ -57,13 +57,23 @@ const hostOf = (u: string): string | null => {
     return null;
   }
 };
-const normDomain = (d: string) => d.trim().toLowerCase().replace(/^\*?\.?/, "");
-const matchDomain = (host: string, list: string[]) => list.find((d) => host === normDomain(d) || host.endsWith(`.${normDomain(d)}`));
+export const normDomain = (d: string) => d.trim().toLowerCase().replace(/^\*?\.?/, "");
+export const matchDomain = (host: string, list: string[]) => list.find((d) => host === normDomain(d) || host.endsWith(`.${normDomain(d)}`));
 
-function urlsInParams(v: unknown, out: string[] = [], depth = 0): string[] {
+// Matches a bare domain/host too (e.g. "chase.com/login" or "chase.com" with no scheme),
+// not just strings that already start with a scheme or "www." -- a tool's url/targetId param
+// is not guaranteed to include either, and treating "no scheme" as "not a URL" let a rule's
+// domain list silently never match, letting the call through completely ungated.
+const BARE_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(\/|:|\?|#|$)/i;
+export function looksLikeUrlOrHost(v: string): boolean {
+  const s = v.trim();
+  if (/^(https?:\/\/|www\.)/i.test(s)) return true;
+  return BARE_HOST_RE.test(s);
+}
+export function urlsInParams(v: unknown, out: string[] = [], depth = 0): string[] {
   if (depth > 4 || v == null) return out;
   if (typeof v === "string") {
-    if (/^(https?:\/\/|www\.)/i.test(v.trim())) out.push(v.trim());
+    if (looksLikeUrlOrHost(v)) out.push(v.trim());
   } else if (Array.isArray(v)) v.forEach((x) => urlsInParams(x, out, depth + 1));
   else if (typeof v === "object") Object.values(v as object).forEach((x) => urlsInParams(x, out, depth + 1));
   return out;
@@ -219,7 +229,14 @@ export default definePluginEntry({
     api.on(
       "before_tool_call",
       async (event: any, ctx: any) => {
-        const toolRules = rules.filter((r) => r.tool === event.toolName);
+        // Evaluated strictest-tier-first, regardless of config order -- otherwise a more
+        // permissive rule for the same tool, if it happens to be listed earlier, matches and
+        // returns before a stricter rule for the same call is ever checked.
+        const TIER_RANK: Record<Tier, number> = { blocked: 0, ironclad: 1, gated: 2 };
+        const toolRules = rules
+          .filter((r) => r.tool === event.toolName)
+          .slice()
+          .sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier]);
         if (toolRules.length === 0) return;
         const p = (event.params || {}) as Record<string, unknown>;
         const sessionKey = String(ctx.sessionKey || "?");
@@ -240,10 +257,19 @@ export default definePluginEntry({
                 break;
               }
             }
-            if (!matchedLabel) continue; // this rule's domain list didn't match this call
+            if (!matchedLabel) {
+              // Visible even when nothing matched, so a param shape this extraction doesn't
+              // recognize shows up in the log instead of silently passing the gate.
+              if (hosts.size === 0) log(`NO-URL-FOUND rule=${rule.tool}/${rule.tier} domains=${rule.domains.join(",")} params=${JSON.stringify(p).slice(0, 200)}`);
+              continue; // this rule's domain list didn't match this call
+            }
           } else if (rule.blockCommandPattern) {
-            const cmd = String(p.command || "");
-            if (!new RegExp(rule.blockCommandPattern).test(cmd)) continue;
+            // Checked against the whole params blob, not just a "command"-named field --
+            // tools don't agree on a param name (browser calls use "url", not "command"), and
+            // checking only p.command meant this rule silently never matched any tool call
+            // whose params didn't happen to use that exact key.
+            const haystack = JSON.stringify(p);
+            if (!new RegExp(rule.blockCommandPattern).test(haystack)) continue;
             matchedLabel = rule.tool;
           } else {
             matchedLabel = rule.tool; // unconditional: every call to this tool matches
