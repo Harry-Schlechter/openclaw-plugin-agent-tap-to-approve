@@ -88,6 +88,32 @@ export function urlsInParams(v: unknown, out: string[] = [], depth = 0): string[
   return out;
 }
 
+// A browser tool call's own params only carry a url for navigation (action "open"/"navigate").
+// A click/type/scroll on an already-open tab ("act") carries only an opaque targetId -- no url
+// at all -- which meant a domain rule could never match ANY post-navigation action, including
+// the actual risky step on a gated site (clicking "Transfer", filling a form). This resolves
+// a targetId to the last known URL for that tab, tracked separately via trackTabUrl below.
+export function resolveTargetUrl(p: Record<string, unknown>, sessionKey: string, tabUrls: Map<string, string>): string | null {
+  const targetId = p.targetId;
+  if (typeof targetId !== "string" || !targetId) return null;
+  return tabUrls.get(`${sessionKey}|${targetId}`) ?? null;
+}
+
+// Finds a tab's resulting URL from a browser tool call's result, after the fact -- the shape
+// observed in practice is result.details.url (confirmed against a real navigate and a real
+// click result), with the same field also appearing nested in result.content[].text JSON. Only
+// details.url is relied on; the nested text copy is not parsed, since it's meant for the model,
+// not this gate, and its exact embedding isn't a stable contract.
+export function urlFromToolResult(result: unknown): string | null {
+  if (result == null || typeof result !== "object") return null;
+  const details = (result as Record<string, unknown>).details;
+  if (details != null && typeof details === "object") {
+    const url = (details as Record<string, unknown>).url;
+    if (typeof url === "string" && looksLikeUrlOrHost(url)) return url;
+  }
+  return null;
+}
+
 type IroncladPending = { id: string; result?: "approved" | "denied"; createdAt: number };
 
 export default definePluginEntry({
@@ -109,6 +135,12 @@ export default definePluginEntry({
     const rules: Rule[] = Array.isArray(cfg.rules) ? cfg.rules : [];
     const grants = new Map<string, number>(); // `${session}|${tool}|${matched}` -> expiry ms
     const approvalWindowMinutes = Number(cfg.approvalWindowMinutes) > 0 ? Number(cfg.approvalWindowMinutes) : 30;
+
+    // `${sessionKey}|${targetId}` -> last known URL for that browser tab. Populated from
+    // after_tool_call results (see below) so a later action on the same tab that carries no
+    // url of its own -- a click, a type, a scroll -- can still be checked against where that
+    // tab actually is, instead of silently matching no domain rule at all.
+    const tabUrls = new Map<string, string>();
 
     // --- ironclad setup (only matters if at least one rule uses tier "ironclad") ---
     const ic = cfg.ironclad ?? {};
@@ -235,6 +267,20 @@ export default definePluginEntry({
       return;
     }
 
+    // Tracks each tab's resulting URL after every call (navigation or not) that reports one, so
+    // a later action on the same tab that carries no url of its own can still be resolved. Runs
+    // for every tool, not just the ones with rules -- the tab could be navigated by a tool this
+    // config doesn't otherwise gate, and the tracked URL still needs to stay accurate for it.
+    api.on("after_tool_call", async (event: any, ctx: any) => {
+      const p = (event.params || {}) as Record<string, unknown>;
+      const targetId = p.targetId;
+      if (typeof targetId !== "string" || !targetId) return;
+      const url = urlFromToolResult(event.result);
+      if (!url) return;
+      const sessionKey = String(ctx.sessionKey || "?");
+      tabUrls.set(`${sessionKey}|${targetId}`, url);
+    });
+
     api.on(
       "before_tool_call",
       async (event: any, ctx: any) => {
@@ -257,6 +303,13 @@ export default definePluginEntry({
             const hosts = new Set<string>();
             for (const u of urlsInParams(p)) {
               const h = hostOf(u);
+              if (h) hosts.add(h);
+            }
+            // No url in this call's own params (e.g. a click/type on an already-open tab) --
+            // fall back to the last URL this tab was known to be on.
+            if (hosts.size === 0) {
+              const tracked = resolveTargetUrl(p, sessionKey, tabUrls);
+              const h = tracked ? hostOf(tracked) : null;
               if (h) hosts.add(h);
             }
             for (const h of hosts) {

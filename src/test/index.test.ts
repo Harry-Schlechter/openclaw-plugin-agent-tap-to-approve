@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { hostOf, ironcladPendingKey, matchDomain, urlsInParams } from "../index.js";
+import { hostOf, ironcladPendingKey, matchDomain, resolveTargetUrl, urlFromToolResult, urlsInParams } from "../index.js";
 
 // Regression tests for the authorization gaps ClawHub's security scan flagged: domain rules
 // silently never matching a scheme-less URL, blockCommandPattern only ever checking a
@@ -67,4 +67,54 @@ test("ironcladPendingKey scopes separately per session", () => {
   const sessionA = ironcladPendingKey("session-a", "chase.com", "open", "chase.com/login");
   const sessionB = ironcladPendingKey("session-b", "chase.com", "open", "chase.com/login");
   assert.notEqual(sessionA, sessionB);
+});
+
+// Regression tests for the "existing-tab actions" gap the scan also flagged: a click/type on an
+// already-open tab carries only a targetId, no url -- so without tracking, a domain rule could
+// never match the actual risky step (clicking "Transfer") after the initial navigation.
+
+test("urlFromToolResult reads the url out of a real navigate result shape", () => {
+  const result = { details: { ok: true, targetId: "B9037601B967F029677E6417578E484E", url: "https://example.com/" } };
+  assert.equal(urlFromToolResult(result), "https://example.com/");
+});
+
+test("urlFromToolResult reads the url out of a real click/act result shape", () => {
+  const result = { details: { ok: true, targetId: "B9037601B967F029677E6417578E484E", url: "https://www.iana.org/help/example-domains" } };
+  assert.equal(urlFromToolResult(result), "https://www.iana.org/help/example-domains");
+});
+
+test("urlFromToolResult returns null when there's no details.url at all (e.g. a snapshot call)", () => {
+  assert.equal(urlFromToolResult({ details: { ok: true } }), null);
+  assert.equal(urlFromToolResult(null), null);
+  assert.equal(urlFromToolResult("not an object"), null);
+});
+
+test("resolveTargetUrl returns null for a call with no targetId (nothing tracked yet)", () => {
+  const tabUrls = new Map<string, string>();
+  assert.equal(resolveTargetUrl({ action: "act" }, "session-1", tabUrls), null);
+});
+
+test("resolveTargetUrl finds a previously tracked URL for this session+tab", () => {
+  const tabUrls = new Map<string, string>();
+  tabUrls.set("session-1|t1", "https://chase.com/login");
+  assert.equal(resolveTargetUrl({ targetId: "t1" }, "session-1", tabUrls), "https://chase.com/login");
+});
+
+test("resolveTargetUrl does not leak a tracked URL across sessions (same targetId, different session)", () => {
+  const tabUrls = new Map<string, string>();
+  tabUrls.set("session-1|t1", "https://chase.com/login");
+  assert.equal(resolveTargetUrl({ targetId: "t1" }, "session-2", tabUrls), null);
+});
+
+test("end-to-end: a click on an already-open tab resolves to the tab's tracked domain", () => {
+  const tabUrls = new Map<string, string>();
+  // Simulates the after_tool_call handler recording where tab t1 is, after a navigate.
+  tabUrls.set("session-1|t1", "https://chase.com/login");
+  // Simulates a later before_tool_call for a click on that same tab -- no url in its own params.
+  const clickParams = { action: "act", targetId: "t1", request: { kind: "click", ref: "e1", targetId: "t1" } };
+  assert.deepEqual(urlsInParams(clickParams), []); // confirms the click truly carries no url itself
+  const tracked = resolveTargetUrl(clickParams, "session-1", tabUrls);
+  assert.equal(tracked, "https://chase.com/login");
+  assert.equal(hostOf(tracked!), "chase.com");
+  assert.equal(matchDomain(hostOf(tracked!)!, ["chase.com"]), "chase.com");
 });

@@ -1,6 +1,6 @@
 {
   "name": "openclaw-plugin-agent-tap-to-approve",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "OpenClaw plugin: gate specific tool calls (optionally by domain) behind a real human tapping a push notification on their phone, via agent-tap-to-approve.",
   "type": "module",
   "files": [
