@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { hostOf, matchDomain, urlsInParams } from "../index.js";
+import { hostOf, ironcladPendingKey, matchDomain, urlsInParams } from "../index.js";
 
-// Regression tests for the two authorization gaps ClawHub's security scan flagged in 1.0.0:
-// domain rules silently never matching a scheme-less URL, and blockCommandPattern only ever
-// checking a "command"-named param that non-exec tools (like browser) don't have.
+// Regression tests for the authorization gaps ClawHub's security scan flagged: domain rules
+// silently never matching a scheme-less URL, blockCommandPattern only ever checking a
+// "command"-named param that non-exec tools (like browser) don't have, and an ironclad
+// approval being keyed only on session+domain so a second, different action on the same
+// domain could silently reuse the first action's phone-tap approval.
 
 test("urlsInParams finds a bare domain with no scheme (the scan's core finding)", () => {
   const found = urlsInParams({ url: "chase.com/login" });
@@ -47,4 +49,22 @@ test("matchDomain does not false-positive on a domain that merely contains the t
 
 test("matchDomain matches a real subdomain of a listed domain", () => {
   assert.equal(matchDomain("myaccounts.capitalone.com", ["capitalone.com"]), "capitalone.com");
+});
+
+test("ironcladPendingKey gives two different actions on the same domain different keys", () => {
+  const openKey = ironcladPendingKey("session-1", "chase.com", "open", "chase.com/login");
+  const transferKey = ironcladPendingKey("session-1", "chase.com", "click", "transfer funds button");
+  assert.notEqual(openKey, transferKey, "a second, different action must not reuse the first action's pending/approved record");
+});
+
+test("ironcladPendingKey gives the same action+detail on the same domain the same key (so a retry of the same call still resolves)", () => {
+  const first = ironcladPendingKey("session-1", "chase.com", "open", "chase.com/login");
+  const second = ironcladPendingKey("session-1", "chase.com", "open", "chase.com/login");
+  assert.equal(first, second);
+});
+
+test("ironcladPendingKey scopes separately per session", () => {
+  const sessionA = ironcladPendingKey("session-a", "chase.com", "open", "chase.com/login");
+  const sessionB = ironcladPendingKey("session-b", "chase.com", "open", "chase.com/login");
+  assert.notEqual(sessionA, sessionB);
 });

@@ -60,6 +60,15 @@ export const hostOf = (u: string): string | null => {
 export const normDomain = (d: string) => d.trim().toLowerCase().replace(/^\*?\.?/, "");
 export const matchDomain = (host: string, list: string[]) => list.find((d) => host === normDomain(d) || host.endsWith(`.${normDomain(d)}`));
 
+// Keyed on the specific action+detail too, not just session+domain -- otherwise a second,
+// different action on the same domain (e.g. a "transfer funds" click fired while an earlier
+// "open" navigation's approval is still pending) would silently ride on whatever the FIRST
+// action's phone tap resolves to, even though the human only ever saw the first action's label
+// in the push notification. Each distinct action gets its own request and its own phone prompt
+// describing exactly what it is.
+export const ironcladPendingKey = (sessionKey: string, label: string, action: string, detail: string) =>
+  `${sessionKey}|${label}|${action}|${detail}`;
+
 // Matches a bare domain/host too (e.g. "chase.com/login" or "chase.com" with no scheme),
 // not just strings that already start with a scheme or "www." -- a tool's url/targetId param
 // is not guaranteed to include either, and treating "no scheme" as "not a URL" let a rule's
@@ -198,7 +207,7 @@ export default definePluginEntry({
         log(`IRONCLAD DENY ${label}: callback server is down, failing closed`);
         return "denied";
       }
-      const key = `${sessionKey}|${label}`;
+      const key = ironcladPendingKey(sessionKey, label, action, detail);
       const existing = pendingIronclad.get(key);
       if (existing) {
         if (existing.result === "approved") {
