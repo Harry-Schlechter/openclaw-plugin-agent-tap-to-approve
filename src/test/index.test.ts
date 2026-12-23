@@ -19,6 +19,13 @@ import { canonicalOperation, hostOf, ironcladPendingKey, matchDomain, resolveAut
 //      url (the new destination) was resolved against the tab's OLD tracked url, ignoring the
 //      real navigation destination entirely -- letting a navigation INTO a protected domain be
 //      silently waved through as long as the tab started out somewhere unprotected.
+//   7. (MCP07, round 3) A tab's tracked URL was never invalidated when a call targeting that tab
+//      completed WITHOUT this plugin being able to confirm the tab's resulting location (a
+//      redirect, page-initiated navigation, or unrecognized result shape) -- the stale old entry
+//      stayed trusted indefinitely. Also: a gated-tier approval granted from a match on that
+//      cached URL could be reused via the time-window grant even though the match was never
+//      verified by the call it's being reused for. Also: the approval summary never disclosed
+//      p.command for exec-style tools, even though command is part of the approval identity.
 
 test("hostOf resolves a bare domain the same as a scheme-prefixed one", () => {
   assert.equal(hostOf("chase.com/login"), "chase.com");
@@ -166,6 +173,19 @@ test("canonicalOperation: entered text appears in the summary shown to the opera
   assert.match(summary, /50000/);
 });
 
+test("canonicalOperation: the summary discloses the actual command for an exec-style call (round-3 fix)", () => {
+  const { summary } = canonicalOperation("exec", { command: "rm -rf /important-data", action: "run" }, { sourceUrl: null, destinationUrl: null });
+  assert.match(summary, /rm -rf \/important-data/, "the operator must see the real command, not just the action name, before approving an exec call");
+});
+
+test("canonicalOperation: two different commands produce different keys AND different summaries (round-3 fix)", () => {
+  const safe = canonicalOperation("exec", { command: "ls -la", action: "run" }, { sourceUrl: null, destinationUrl: null });
+  const dangerous = canonicalOperation("exec", { command: "rm -rf /", action: "run" }, { sourceUrl: null, destinationUrl: null });
+  assert.notEqual(safe.key, dangerous.key);
+  assert.notEqual(safe.summary, dangerous.summary);
+  assert.match(dangerous.summary, /rm -rf \//);
+});
+
 test("ironcladPendingKey gives two different canonical operations different keys", () => {
   const openKey = ironcladPendingKey("session-1", "canonical-key-open");
   const transferKey = ironcladPendingKey("session-1", "canonical-key-transfer");
@@ -217,4 +237,39 @@ test("end-to-end: navigating an open, unprotected tab INTO a protected domain is
 
   const matched = hosts.map((h) => matchDomain(h, ["chase.com"])).find((m) => m);
   assert.equal(matched, "chase.com", "a domain rule for chase.com must match this navigation, even though the tab started on an unrelated site");
+});
+
+test("resolveAuthoritativeUrls: a click/type with no url of its own can ONLY ever produce a cache-derived sourceUrl, never a fresh destinationUrl (round-3 fix)", () => {
+  const tabUrls = new Map<string, string>();
+  tabUrls.set("session-1|t1", "https://chase.com/accounts");
+
+  const clickParams = { action: "click", targetId: "t1", ref: "#transfer-button" };
+  const resolved = resolveAuthoritativeUrls(clickParams, "session-1", tabUrls);
+
+  assert.equal(resolved.destinationUrl, null, "a click carries no url param, so there is nothing fresh to resolve as a destination");
+  assert.equal(resolved.sourceUrl, "https://chase.com/accounts", "the only available URL is the tab's tracked (cached, potentially stale) location");
+  // This is exactly the shape the gate's matchedViaCacheOnly flag exists to distinguish: a
+  // domain match here can only ever rest on resolved.sourceUrl, never on a value this exact
+  // call verified itself -- so it must never be allowed to populate or reuse a time-windowed
+  // approval grant.
+});
+
+test("resolveAuthoritativeUrls: a navigation carrying its own url never needs the cache to produce a destinationUrl, even on an untracked tab (round-3 fix)", () => {
+  const tabUrls = new Map<string, string>(); // empty -- this tab's URL was never previously tracked
+  const navigateParams = { action: "open", targetId: "t9", url: "https://chase.com/transfer" };
+  const resolved = resolveAuthoritativeUrls(navigateParams, "session-1", tabUrls);
+
+  assert.equal(resolved.sourceUrl, null, "nothing was ever tracked for this tab, so there is no cached source to fall back to");
+  assert.equal(resolved.destinationUrl, "https://chase.com/transfer", "the destination comes straight from this call's own url param -- never stale, never cache-dependent");
+});
+
+test("urlFromToolResult: an unrecognized result shape resolves to null, which is what drives the gate to invalidate (not keep) a tab's stale cached URL (round-3 fix)", () => {
+  assert.equal(urlFromToolResult({ details: { somethingElse: "no url field at all" } }), null);
+  assert.equal(urlFromToolResult({ content: [{ text: "https://chase.com" }] }), null, "a URL only present inside the nested model-facing content text must not be trusted as a confirmed tab location");
+  assert.equal(urlFromToolResult(null), null);
+  assert.equal(urlFromToolResult("not even an object"), null);
+  // The gate's after_tool_call handler deletes (rather than leaves stale) a tab's tracked URL
+  // whenever this returns null for a call that targeted that tab -- an unconfirmed result must
+  // never be treated as "no change," since a redirect or page-initiated navigation this plugin
+  // never observed could have moved the tab in the meantime.
 });

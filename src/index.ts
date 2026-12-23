@@ -176,11 +176,15 @@ export function canonicalOperation(toolName: string, p: Record<string, unknown>,
 
   // The summary must show the real destination, never substitute the source page for it: if
   // this call is navigating somewhere, that new destination is what the operator needs to see
-  // and approve, not wherever the tab happened to be a moment ago.
+  // and approve, not wherever the tab happened to be a moment ago. It must also show the actual
+  // command for an exec-style call -- command is part of the approval KEY (above) but was
+  // previously left out of the operator-facing summary entirely, meaning the phone/chat prompt
+  // never disclosed the one field that most determines whether an exec call is safe.
   const target = resolved.destinationUrl || resolved.sourceUrl || ref || "(unknown target)";
   const summaryBits = [action];
   if (kind) summaryBits.push(kind);
   if (enteredValue) summaryBits.push(`entering "${enteredValue.slice(0, 80)}"`);
+  if (command) summaryBits.push(`running "${command.slice(0, 160)}"`);
   summaryBits.push(`on ${target}`);
   if (resolved.destinationUrl && resolved.sourceUrl && resolved.destinationUrl !== resolved.sourceUrl) {
     summaryBits.push(`(navigating from ${resolved.sourceUrl})`);
@@ -350,14 +354,29 @@ export default definePluginEntry({
     // a later action on the same tab that carries no url of its own can still be resolved. Runs
     // for every tool, not just the ones with rules -- the tab could be navigated by a tool this
     // config doesn't otherwise gate, and the tracked URL still needs to stay accurate for it.
+    //
+    // Just as important as setting a fresh value: a tracked URL is DELETED, not left alone,
+    // whenever an action targeting that tab completes without this plugin being able to confirm
+    // where the tab ended up. A redirect, a page-initiated navigation, a result shape this
+    // extraction doesn't recognize, or the target simply closing can all move or invalidate a
+    // tab without this call's result saying so in the one field urlFromToolResult looks at --
+    // and leaving the OLD entry in place in that case is exactly the staleness this cache is
+    // meant never to cause: resolveAuthoritativeUrls would keep handing out a URL that's no
+    // longer known to be true. Deleting it instead makes the next check for this tab come back
+    // unresolved, which fails closed (see the UNRESOLVED-TARGET branch below) rather than
+    // trusting data this plugin can no longer vouch for.
     api.on("after_tool_call", async (event: any, ctx: any) => {
       const p = (event.params || {}) as Record<string, unknown>;
       const targetId = p.targetId;
       if (typeof targetId !== "string" || !targetId) return;
-      const url = urlFromToolResult(event.result);
-      if (!url) return;
       const sessionKey = String(ctx.sessionKey || "?");
-      tabUrls.set(`${sessionKey}|${targetId}`, url);
+      const mapKey = `${sessionKey}|${targetId}`;
+      const url = urlFromToolResult(event.result);
+      if (!url) {
+        tabUrls.delete(mapKey);
+        return;
+      }
+      tabUrls.set(mapKey, url);
     });
 
     api.on(
@@ -392,18 +411,35 @@ export default definePluginEntry({
 
         for (const rule of toolRules) {
           let matchedLabel: string | null = null;
+          // True only when this match came SOLELY from resolved.sourceUrl -- a value read from
+          // tabUrls, populated by a PRIOR call's result, not verified by this call itself. A
+          // hook can't synchronously ask the browser "what is this tab's URL right now"; it can
+          // only trust what an earlier after_tool_call reported, which an intervening
+          // navigation, redirect, or page-initiated change this plugin never observed could have
+          // made stale by the time this call runs. destinationUrl is never stale in this sense:
+          // it's this exact call's own url param, fresh on every evaluation. A match resting on
+          // cached state alone must never be treated as equivalent to one verified fresh -- see
+          // the gated-tier grant-window check below, which this flag exists to gate.
+          let matchedViaCacheOnly = false;
 
           if (rule.domains && rule.domains.length) {
             if (resolvedHosts.length > 0) {
               // Strictest applicable requirement: if EITHER the source page or the navigation
               // destination matches a protected domain, this rule applies -- a protected source
               // page being navigated away from, and an unprotected source page being navigated
-              // INTO a protected destination, are both covered.
-              for (const h of resolvedHosts) {
-                const m = matchDomain(h, rule.domains);
-                if (m) {
-                  matchedLabel = m;
-                  break;
+              // INTO a protected destination, are both covered. destinationUrl is checked first
+              // so a call that has BOTH a matching fresh destination and a matching cached
+              // source is recorded as fresh, not cache-only.
+              const destHost = resolved.destinationUrl ? hostOf(resolved.destinationUrl) : null;
+              const destMatch = destHost ? matchDomain(destHost, rule.domains) : undefined;
+              if (destMatch) {
+                matchedLabel = destMatch;
+              } else {
+                const srcHost = resolved.sourceUrl ? hostOf(resolved.sourceUrl) : null;
+                const srcMatch = srcHost ? matchDomain(srcHost, rule.domains) : undefined;
+                if (srcMatch) {
+                  matchedLabel = srcMatch;
+                  matchedViaCacheOnly = true;
                 }
               }
               if (!matchedLabel) continue; // neither resolved URL matched this rule's domain list
@@ -455,18 +491,29 @@ export default definePluginEntry({
           // just session+tool+label, so a previously approved navigation can't silently cover a
           // later, different operation (e.g. a click) on the same matched domain.
           const grantKey = `${sessionKey}|${event.toolName}|${matchedLabel}|${canonicalKey}`;
-          if ((grants.get(grantKey) || 0) > Date.now()) return; // approved window still open
-          log(`ASK ${matchedLabel} tool=${event.toolName} ${summary}`);
+          // A match resting solely on a cached (possibly stale) tab URL never gets to reuse a
+          // standing grant, no matter how recently it was approved -- only a match verified by
+          // THIS call's own fresh destinationUrl can rely on the time-window reuse below. This
+          // is what actually closes the staleness gap: caching the tab's URL stays useful as a
+          // signal that a rule MIGHT apply (so it still fails closed / asks), but it can never by
+          // itself be treated as equivalent to state verified on this exact call, so an
+          // intervening navigation/redirect this plugin never observed can't silently extend an
+          // old approval to a call it was never actually checked against.
+          if (!matchedViaCacheOnly && (grants.get(grantKey) || 0) > Date.now()) return; // approved window still open, and verified fresh
+          log(`ASK ${matchedLabel} tool=${event.toolName} ${summary}${matchedViaCacheOnly ? " (cache-only match -- no grant reuse)" : ""}`);
           return {
             requireApproval: {
               title: `${event.toolName}: ${matchedLabel}`,
-              description: `Agent wants to: ${summary}. Approving lets it repeat this exact operation for ${approvalWindowMinutes} minutes in this session.`,
+              description: `Agent wants to: ${summary}. ${matchedViaCacheOnly ? "This match relies on a previously tracked page location, so it always requires a fresh approval." : `Approving lets it repeat this exact operation for ${approvalWindowMinutes} minutes in this session.`}`,
               severity: "warning" as const,
               timeoutMs: 10 * 60_000,
               allowedDecisions: ["allow-once", "deny"] as Array<"allow-once" | "deny">,
               onResolution: (d: string) => {
                 log(`RESOLVED ${matchedLabel} -> ${d}`);
-                if (d === "allow-once") grants.set(grantKey, Date.now() + approvalWindowMinutes * 60_000);
+                // Cache-derived matches never populate the grant map -- there is nothing for a
+                // later call to legitimately reuse, since this approval was never verified
+                // against fresh state in the first place.
+                if (d === "allow-once" && !matchedViaCacheOnly) grants.set(grantKey, Date.now() + approvalWindowMinutes * 60_000);
               },
             },
           };

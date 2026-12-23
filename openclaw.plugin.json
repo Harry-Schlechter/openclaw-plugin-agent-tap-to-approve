@@ -2,7 +2,7 @@
   "id": "agent-tap-to-approve",
   "name": "Agent Tap to Approve",
   "description": "Gate specific tool calls (optionally by domain) behind a real human tapping a push notification on their phone. The agent cannot approve its own gated actions -- approval requires a tap on a channel the agent process never touches.",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "categories": ["security"],
   "activation": { "onStartup": true },
   "configSchema": {
