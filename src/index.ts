@@ -15,6 +15,7 @@
 // (e.g. a raw exec/curl call reaching the same site a "browser" rule protects), write a rule for
 // that tool too -- see the README's "gate every path" note.
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { RequestStore } from "agent-tap-to-approve/dist/requests.js";
@@ -60,43 +61,50 @@ export const hostOf = (u: string): string | null => {
 export const normDomain = (d: string) => d.trim().toLowerCase().replace(/^\*?\.?/, "");
 export const matchDomain = (host: string, list: string[]) => list.find((d) => host === normDomain(d) || host.endsWith(`.${normDomain(d)}`));
 
-// Keyed on the specific action+detail too, not just session+domain -- otherwise a second,
-// different action on the same domain (e.g. a "transfer funds" click fired while an earlier
-// "open" navigation's approval is still pending) would silently ride on whatever the FIRST
-// action's phone tap resolves to, even though the human only ever saw the first action's label
-// in the push notification. Each distinct action gets its own request and its own phone prompt
-// describing exactly what it is.
-export const ironcladPendingKey = (sessionKey: string, label: string, action: string, detail: string) =>
-  `${sessionKey}|${label}|${action}|${detail}`;
+// Keyed on a canonical fingerprint of the WHOLE operation (see canonicalOperation below), not
+// just session+domain and not a single truncated display field -- otherwise a second, different
+// action on the same domain/tab (e.g. a "transfer funds" click fired while an earlier "open"
+// navigation's approval is still pending, or fired right after an approved click once that
+// approval is consumed) could silently ride on whatever an unrelated action's phone tap
+// resolved to. Each distinct operation gets its own request and its own phone prompt describing
+// exactly what it is.
+export const ironcladPendingKey = (sessionKey: string, canonicalKey: string) => `${sessionKey}|${canonicalKey}`;
 
 // Matches a bare domain/host too (e.g. "chase.com/login" or "chase.com" with no scheme),
-// not just strings that already start with a scheme or "www." -- a tool's url/targetId param
-// is not guaranteed to include either, and treating "no scheme" as "not a URL" let a rule's
-// domain list silently never match, letting the call through completely ungated.
+// not just strings that already start with a scheme or "www." -- a tool's url param is not
+// guaranteed to include either, and treating "no scheme" as "not a URL" let a rule's domain
+// list silently never match, letting the call through completely ungated.
 const BARE_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(\/|:|\?|#|$)/i;
 export function looksLikeUrlOrHost(v: string): boolean {
   const s = v.trim();
   if (/^(https?:\/\/|www\.)/i.test(s)) return true;
   return BARE_HOST_RE.test(s);
 }
-export function urlsInParams(v: unknown, out: string[] = [], depth = 0): string[] {
-  if (depth > 4 || v == null) return out;
-  if (typeof v === "string") {
-    if (looksLikeUrlOrHost(v)) out.push(v.trim());
-  } else if (Array.isArray(v)) v.forEach((x) => urlsInParams(x, out, depth + 1));
-  else if (typeof v === "object") Object.values(v as object).forEach((x) => urlsInParams(x, out, depth + 1));
-  return out;
-}
 
-// A browser tool call's own params only carry a url for navigation (action "open"/"navigate").
-// A click/type/scroll on an already-open tab ("act") carries only an opaque targetId -- no url
-// at all -- which meant a domain rule could never match ANY post-navigation action, including
-// the actual risky step on a gated site (clicking "Transfer", filling a form). This resolves
-// a targetId to the last known URL for that tab, tracked separately via trackTabUrl below.
-export function resolveTargetUrl(p: Record<string, unknown>, sessionKey: string, tabUrls: Map<string, string>): string | null {
+// Resolves the one authoritative destination for a tool call -- NOT a generic recursive scan of
+// every string in params that happens to look like a URL. That approach let incidental URL-like
+// content (a form value, a typed label, an unrelated nested field) stand in for the real
+// destination, which could both wrongly match a domain rule that shouldn't apply, and -- more
+// dangerously -- mask the real tab target: if an incidental string elsewhere in params produced
+// a non-empty host set, the tracked-tab-URL fallback below was skipped entirely even when the
+// call was really acting on a different, protected tab.
+//
+// The rule here is tool-call-shape-aware instead:
+//   - A call that names an existing tab (`targetId` present) is ALWAYS resolved against that
+//     tab's own tracked URL, full stop -- nothing else in params can override or substitute for
+//     it, incidental URL-like content included. If the tab's URL isn't tracked yet, the
+//     destination is unresolved (fails closed, see below), not "whatever else was found."
+//   - A call with no targetId is a navigation/non-tab call; only its OWN top-level `url` field
+//     (the one real field browser "open" calls use) is treated as the destination -- never
+//     anything nested, and never arbitrary other top-level fields.
+export function resolveAuthoritativeUrl(p: Record<string, unknown>, sessionKey: string, tabUrls: Map<string, string>): string | null {
   const targetId = p.targetId;
-  if (typeof targetId !== "string" || !targetId) return null;
-  return tabUrls.get(`${sessionKey}|${targetId}`) ?? null;
+  if (typeof targetId === "string" && targetId) {
+    return tabUrls.get(`${sessionKey}|${targetId}`) ?? null;
+  }
+  const url = p.url;
+  if (typeof url === "string" && looksLikeUrlOrHost(url)) return url.trim();
+  return null;
 }
 
 // Finds a tab's resulting URL from a browser tool call's result, after the fact -- the shape
@@ -112,6 +120,50 @@ export function urlFromToolResult(result: unknown): string | null {
     if (typeof url === "string" && looksLikeUrlOrHost(url)) return url;
   }
   return null;
+}
+
+// Canonical identity of an operation, used both as the ironclad approval key AND as the
+// human-readable summary sent in the push notification -- the same data drives both, so the
+// approval can never be bound to a looser identity than what the operator actually saw. Includes
+// every execution-relevant field: the tool, the resolved destination, the nested operation kind
+// (click/type/etc) and its target reference, and -- separately -- any entered text (truncated
+// only for DISPLAY, never for the key itself, so two different typed values always get distinct
+// keys even if their first 120 characters happen to collide).
+export interface CanonicalOperation {
+  key: string; // stable, used for the approval map -- never truncated
+  summary: string; // human-readable, shown in the push notification
+}
+export function canonicalOperation(toolName: string, p: Record<string, unknown>, resolvedUrl: string | null): CanonicalOperation {
+  const action = typeof p.action === "string" ? p.action : toolName;
+  const request = p.request && typeof p.request === "object" ? (p.request as Record<string, unknown>) : null;
+  const kind = request && typeof request.kind === "string" ? request.kind : null;
+  const ref = request && typeof request.ref === "string" ? request.ref : null;
+  // Entered text (e.g. a "type" action's value) is execution-relevant and must be part of the
+  // key, not just the display string -- otherwise two different typed values on the same
+  // control would collapse to the same approval.
+  const enteredValue =
+    (typeof p.text === "string" && p.text) ||
+    (typeof p.value === "string" && p.value) ||
+    (request && typeof request.text === "string" && request.text) ||
+    (request && typeof request.value === "string" && request.value) ||
+    null;
+  const command = typeof p.command === "string" ? p.command : null;
+
+  const keyParts = [toolName, action, kind ?? "", ref ?? "", resolvedUrl ?? "", enteredValue ?? "", command ?? ""];
+  // Hashed rather than concatenated raw: keeps the map key bounded regardless of how long an
+  // entered value is, while still being a 1:1 function of every field above (no truncation
+  // collisions -- unlike the old approach of slicing a single display string to 120 chars and
+  // using THAT as the identity).
+  const key = crypto.createHash("sha256").update(JSON.stringify(keyParts)).digest("hex");
+
+  const target = resolvedUrl || ref || "(unknown target)";
+  const summaryBits = [action];
+  if (kind) summaryBits.push(kind);
+  if (enteredValue) summaryBits.push(`entering "${enteredValue.slice(0, 80)}"`);
+  summaryBits.push(`on ${target}`);
+  const summary = summaryBits.join(" ");
+
+  return { key, summary };
 }
 
 type IroncladPending = { id: string; result?: "approved" | "denied"; createdAt: number };
@@ -192,11 +244,11 @@ export default definePluginEntry({
       }
     }
 
-    function startIroncladRequest(key: string, label: string, action: string, detail: string): IroncladPending {
-      const actionPayload = { label, action, detail, at: new Date().toISOString() };
+    function startIroncladRequest(mapKey: string, label: string, summary: string): IroncladPending {
+      const actionPayload = { label, summary, at: new Date().toISOString() };
       const { id, approveToken, denyToken, wait } = ironcladStore.create(actionPayload, ironcladTimeoutMs);
       const pending: IroncladPending = { id, createdAt: Date.now() };
-      pendingIronclad.set(key, pending);
+      pendingIronclad.set(mapKey, pending);
 
       const approveUrl = `${ironcladCallbackBaseUrl}/resolve/${id}/${encodeURIComponent(approveToken)}`;
       const denyUrl = `${ironcladCallbackBaseUrl}/resolve/${id}/${encodeURIComponent(denyToken)}`;
@@ -207,12 +259,15 @@ export default definePluginEntry({
             { baseUrl: ironcladNtfyBaseUrl, topic: ironcladNtfyTopic },
             {
               title: `Ironclad: ${label}`,
-              message: `Agent wants to ${action || "do something"} on ${label}${detail ? ` (${detail})` : ""}. Tap to approve or deny.`,
+              // The summary (not a bare tab id or label alone) is what the operator actually
+              // approves -- it must describe the real operation, since a tab identifier alone
+              // doesn't tell a human what they're being asked to allow.
+              message: `Agent wants to: ${summary}. Tap to approve or deny.`,
               approveUrl,
               denyUrl,
             },
           );
-          log(`IRONCLAD ASK ${label} action=${action} id=${id}`);
+          log(`IRONCLAD ASK ${label} summary="${summary}" id=${id}`);
         } catch (e) {
           log(`IRONCLAD DENY ${label}: push publish failed, failing closed: ${String(e).slice(0, 200)}`);
           pending.result = "denied";
@@ -223,14 +278,14 @@ export default definePluginEntry({
         pending.result = decision;
         publishConfirmation(
           { baseUrl: ironcladNtfyBaseUrl, topic: ironcladNtfyTopic },
-          { title: decision === "approved" ? "Approved ✅" : "Denied ❌", message: `${label}: ${action || "tool use"}${detail ? ` (${detail})` : ""}` },
+          { title: decision === "approved" ? "Approved ✅" : "Denied ❌", message: summary },
         ).catch((e) => log(`IRONCLAD confirmation push failed (non-fatal): ${String(e).slice(0, 150)}`));
       })();
 
       return pending;
     }
 
-    function checkIroncladPresence(sessionKey: string, label: string, action: string, detail: string): "approved" | "denied" | "pending" {
+    function checkIroncladPresence(sessionKey: string, label: string, canonicalKey: string, summary: string): "approved" | "denied" | "pending" {
       if (!ironcladNtfyTopic) {
         log(`IRONCLAD DENY ${label}: ironclad.ntfyTopic not configured, failing closed`);
         return "denied";
@@ -239,24 +294,24 @@ export default definePluginEntry({
         log(`IRONCLAD DENY ${label}: callback server is down, failing closed`);
         return "denied";
       }
-      const key = ironcladPendingKey(sessionKey, label, action, detail);
-      const existing = pendingIronclad.get(key);
+      const mapKey = ironcladPendingKey(sessionKey, canonicalKey);
+      const existing = pendingIronclad.get(mapKey);
       if (existing) {
         if (existing.result === "approved") {
-          pendingIronclad.delete(key); // single-use: consumed by this call, next action re-asks
+          pendingIronclad.delete(mapKey); // single-use: consumed by this call, next action re-asks
           return "approved";
         }
         if (existing.result === "denied") {
-          pendingIronclad.delete(key);
+          pendingIronclad.delete(mapKey);
           return "denied";
         }
         if (Date.now() - existing.createdAt > ironcladTimeoutMs) {
-          pendingIronclad.delete(key); // defensive fallback; the background wait() should already have settled this
+          pendingIronclad.delete(mapKey); // defensive fallback; the background wait() should already have settled this
           return "denied";
         }
         return "pending";
       }
-      startIroncladRequest(key, label, action, detail);
+      startIroncladRequest(mapKey, label, summary);
       return "pending";
     }
 
@@ -296,34 +351,33 @@ export default definePluginEntry({
         const p = (event.params || {}) as Record<string, unknown>;
         const sessionKey = String(ctx.sessionKey || "?");
 
+        // Resolved once per call, not per rule: the one authoritative destination this call is
+        // acting against. For a call naming an existing tab (targetId present), this is ALWAYS
+        // that tab's own tracked URL -- never derived from anything else in params, so incidental
+        // URL-like content elsewhere (a form value, a typed label, an unrelated field) can never
+        // stand in for, or get confused with, the real target. For a navigation call (no
+        // targetId), it's that call's own top-level url field, and nothing else.
+        const resolvedUrl = resolveAuthoritativeUrl(p, sessionKey, tabUrls);
+        const resolvedHost = resolvedUrl ? hostOf(resolvedUrl) : null;
+        const hasTargetId = typeof p.targetId === "string" && p.targetId;
+
         for (const rule of toolRules) {
           let matchedLabel: string | null = null;
 
           if (rule.domains && rule.domains.length) {
-            const hosts = new Set<string>();
-            for (const u of urlsInParams(p)) {
-              const h = hostOf(u);
-              if (h) hosts.add(h);
-            }
-            // No url in this call's own params (e.g. a click/type on an already-open tab) --
-            // fall back to the last URL this tab was known to be on.
-            if (hosts.size === 0) {
-              const tracked = resolveTargetUrl(p, sessionKey, tabUrls);
-              const h = tracked ? hostOf(tracked) : null;
-              if (h) hosts.add(h);
-            }
-            for (const h of hosts) {
-              const m = matchDomain(h, rule.domains);
-              if (m) {
-                matchedLabel = m;
-                break;
-              }
-            }
-            if (!matchedLabel) {
-              // Visible even when nothing matched, so a param shape this extraction doesn't
-              // recognize shows up in the log instead of silently passing the gate.
-              if (hosts.size === 0) log(`NO-URL-FOUND rule=${rule.tool}/${rule.tier} domains=${rule.domains.join(",")} params=${JSON.stringify(p).slice(0, 200)}`);
-              continue; // this rule's domain list didn't match this call
+            if (resolvedHost) {
+              matchedLabel = matchDomain(resolvedHost, rule.domains) ?? null;
+              if (!matchedLabel) continue; // this rule's domain list didn't match this call's real target
+            } else {
+              // The destination could not be resolved at all (no tracked URL for this tab, and
+              // no top-level url on this call). Fail closed rather than silently letting a
+              // domain-scoped rule be skipped just because this extraction couldn't find a
+              // target -- an unresolved target on a protected tool is exactly the case a rule
+              // like this exists to catch, not a reason to wave it through.
+              log(
+                `UNRESOLVED-TARGET rule=${rule.tool}/${rule.tier} domains=${rule.domains.join(",")} hasTargetId=${Boolean(hasTargetId)} params=${JSON.stringify(p).slice(0, 200)}`,
+              );
+              matchedLabel = `unresolved target for ${rule.tool}`;
             }
           } else if (rule.blockCommandPattern) {
             // Checked against the whole params blob, not just a "command"-named field --
@@ -337,16 +391,15 @@ export default definePluginEntry({
             matchedLabel = rule.tool; // unconditional: every call to this tool matches
           }
 
-          const action = String(p.action || event.toolName);
-          const detail = String(p.url || p.command || p.targetId || "").slice(0, 120);
+          const { key: canonicalKey, summary } = canonicalOperation(event.toolName, p, resolvedUrl);
 
           if (rule.tier === "blocked") {
-            log(`BLOCK ${matchedLabel} tool=${event.toolName} action=${action}`);
+            log(`BLOCK ${matchedLabel} tool=${event.toolName} ${summary}`);
             return { block: true, blockReason: `${matchedLabel} is on the blocked list for ${event.toolName}. This cannot be overridden.` };
           }
 
           if (rule.tier === "ironclad") {
-            const status = checkIroncladPresence(sessionKey, matchedLabel, action, detail);
+            const status = checkIroncladPresence(sessionKey, matchedLabel, canonicalKey, summary);
             if (status === "pending") {
               return {
                 block: true,
@@ -359,14 +412,16 @@ export default definePluginEntry({
             return; // approved: single-use, falls through to let this one call proceed
           }
 
-          // tier === "gated"
-          const grantKey = `${sessionKey}|${event.toolName}|${matchedLabel}`;
+          // tier === "gated" -- the approval window is keyed on the canonical operation too, not
+          // just session+tool+label, so a previously approved navigation can't silently cover a
+          // later, different operation (e.g. a click) on the same matched domain.
+          const grantKey = `${sessionKey}|${event.toolName}|${matchedLabel}|${canonicalKey}`;
           if ((grants.get(grantKey) || 0) > Date.now()) return; // approved window still open
-          log(`ASK ${matchedLabel} tool=${event.toolName} action=${action}`);
+          log(`ASK ${matchedLabel} tool=${event.toolName} ${summary}`);
           return {
             requireApproval: {
               title: `${event.toolName}: ${matchedLabel}`,
-              description: `Agent wants to ${action} on ${matchedLabel}${detail ? ` (${detail})` : ""}. Approving lets it use ${matchedLabel} for ${approvalWindowMinutes} minutes in this session.`,
+              description: `Agent wants to: ${summary}. Approving lets it repeat this exact operation for ${approvalWindowMinutes} minutes in this session.`,
               severity: "warning" as const,
               timeoutMs: 10 * 60_000,
               allowedDecisions: ["allow-once", "deny"] as Array<"allow-once" | "deny">,
