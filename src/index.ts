@@ -162,12 +162,21 @@ export function canonicalOperation(toolName: string, p: Record<string, unknown>,
     (request && typeof request.value === "string" && request.value) ||
     null;
   const command = typeof p.command === "string" ? p.command : null;
+  // The browser tab this call targets, when there is one. Omitting this let two calls aimed at
+  // DIFFERENT tabs collapse to the identical approval identity whenever every other field
+  // happened to coincide -- most concretely, two tabs that are both untracked (no cached URL
+  // yet) and carry no url of their own resolve to the exact same "(unknown target)" summary and
+  // empty sourceUrl/destinationUrl, meaning an ironclad approval for an action on tab A could be
+  // silently consumed by a different action on tab B, or a gated grant for tab A could cover
+  // tab B. targetId is part of the operation's identity regardless of whether either resolved
+  // URL also differs, since it names the concrete object the action executes against.
+  const targetId = typeof p.targetId === "string" ? p.targetId : null;
 
   // Both the source (current page) and destination (navigation target) are execution-relevant
   // and must be part of the identity -- a navigation FROM a safe page TO a protected one is a
   // materially different operation from one that stays on the safe page, even if every other
   // field is identical.
-  const keyParts = [toolName, action, kind ?? "", ref ?? "", resolved.sourceUrl ?? "", resolved.destinationUrl ?? "", enteredValue ?? "", command ?? ""];
+  const keyParts = [toolName, action, kind ?? "", ref ?? "", targetId ?? "", resolved.sourceUrl ?? "", resolved.destinationUrl ?? "", enteredValue ?? "", command ?? ""];
   // Hashed rather than concatenated raw: keeps the map key bounded regardless of how long an
   // entered value is, while still being a 1:1 function of every field above (no truncation
   // collisions -- unlike the old approach of slicing a single display string to 120 chars and
@@ -189,6 +198,10 @@ export function canonicalOperation(toolName: string, p: Record<string, unknown>,
   if (resolved.destinationUrl && resolved.sourceUrl && resolved.destinationUrl !== resolved.sourceUrl) {
     summaryBits.push(`(navigating from ${resolved.sourceUrl})`);
   }
+  // Shown whenever there IS a concrete tab, not only when the URL resolution otherwise failed --
+  // the operator should always be able to tell which tab an approval covers, since that's part
+  // of what they're actually authorizing (see targetId's inclusion in the key above).
+  if (targetId) summaryBits.push(`[tab ${targetId}]`);
   const summary = summaryBits.join(" ");
 
   return { key, summary };
@@ -442,7 +455,29 @@ export default definePluginEntry({
                   matchedViaCacheOnly = true;
                 }
               }
-              if (!matchedLabel) continue; // neither resolved URL matched this rule's domain list
+              if (!matchedLabel) {
+                // Neither resolved URL matched this rule's domain list. Logged at this
+                // granularity -- not just silently skipped -- specifically because a
+                // cache-only non-match carries a real, un-fixable residual risk this plugin
+                // cannot close: the sourceUrl came from an earlier after_tool_call, and a
+                // page-initiated navigation or client-side redirect that never goes through
+                // any tool call this plugin's hooks can see could have since moved the tab to
+                // a protected domain without this cache ever being told. No amount of
+                // bounding cache lifetime fixes this -- the unobserved move can happen in the
+                // gap between any two calls, including back-to-back ones -- it requires a way
+                // to query the browser's actual current URL synchronously inside a
+                // before_tool_call hook, which the host does not expose. This log line is the
+                // honest mitigation available today: it makes a real incident forensically
+                // visible (a cache-only non-match immediately followed by evidence the tab was
+                // actually on a protected domain) rather than leaving zero trace of why a
+                // protected action went ungated.
+                if (resolved.sourceUrl && !resolved.destinationUrl) {
+                  log(
+                    `CACHE-ONLY NON-MATCH rule=${rule.tool}/${rule.tier} domains=${rule.domains.join(",")} cachedSourceUrl=${resolved.sourceUrl} targetId=${String(p.targetId ?? "?")} -- letting this through ungated based on a cached URL this call did not itself verify`,
+                  );
+                }
+                continue;
+              }
             } else {
               // Nothing could be resolved at all: no tracked URL for a named tab, and no
               // top-level url on this call. Fail closed rather than silently letting a

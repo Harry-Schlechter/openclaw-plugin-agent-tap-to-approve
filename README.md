@@ -62,6 +62,27 @@ list — nothing else. If a gated capability is also reachable through another t
 `exec`/`curl` call reaching the same site a `browser` rule protects), write a rule for that tool
 too.
 
+## Known limit: a domain rule can't see a page-initiated navigation
+
+For a browser action that carries no `url` of its own (a click, a type), this plugin checks
+domain rules against the target tab's last *known* URL — tracked from the result of whatever
+tool call most recently touched that tab. That tracked URL is always deleted, never left stale,
+whenever a call completes without this plugin being able to confirm where the tab ended up.
+
+That still leaves one real gap this plugin cannot close: a page-initiated navigation or
+client-side redirect that never goes through any tool call at all. Nothing this plugin hooks
+into fires for that, so the tracked URL can be wrong the instant it happens, for as long as it
+takes the next tool call to notice. There is no way to bound this by waiting longer between
+checks — the unobserved move can happen in the gap between any two calls, including two calls
+back to back — and no documented way for a plugin hook to synchronously ask the browser "what is
+this tab's URL right now" to close it outright.
+
+When this happens, it's logged (`CACHE-ONLY NON-MATCH` in the plugin's log file) so a real
+incident is at least forensically visible after the fact, rather than leaving no trace. If your
+threat model can't tolerate this residual gap, don't rely on a domain-scoped rule alone for
+`ironclad`-tier protection of a browser tool — pair it with a rule that gates the *entire* tool,
+or review the log for `CACHE-ONLY NON-MATCH` lines regularly.
+
 ## Development
 
 ```bash

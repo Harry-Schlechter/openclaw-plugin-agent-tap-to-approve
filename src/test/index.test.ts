@@ -26,6 +26,12 @@ import { canonicalOperation, hostOf, ironcladPendingKey, matchDomain, resolveAut
 //      cached URL could be reused via the time-window grant even though the match was never
 //      verified by the call it's being reused for. Also: the approval summary never disclosed
 //      p.command for exec-style tools, even though command is part of the approval identity.
+//   8. (MCP07, round 4) The approval identity never included targetId -- two calls aimed at
+//      DIFFERENT tabs could collapse to the identical canonical key whenever every other field
+//      happened to coincide (most concretely: two untracked tabs, neither carrying a url of its
+//      own, both resolve to empty sourceUrl/destinationUrl and the same "(unknown target)"
+//      summary). An ironclad approval for an action on one tab could be silently consumed by a
+//      different action on a different tab, or a gated grant for one tab could cover another.
 
 test("hostOf resolves a bare domain the same as a scheme-prefixed one", () => {
   assert.equal(hostOf("chase.com/login"), "chase.com");
@@ -272,4 +278,34 @@ test("urlFromToolResult: an unrecognized result shape resolves to null, which is
   // whenever this returns null for a call that targeted that tab -- an unconfirmed result must
   // never be treated as "no change," since a redirect or page-initiated navigation this plugin
   // never observed could have moved the tab in the meantime.
+});
+
+test("canonicalOperation: two untracked tabs with no url of their own get DIFFERENT approval identities, distinguished only by targetId (round-4 fix)", () => {
+  // Before this fix: neither tab has a cached sourceUrl (both untracked) and neither call
+  // carries a destinationUrl (no url param) -- every other field (toolName, action, kind, ref)
+  // is identical here on purpose, to isolate targetId as the only thing that can tell these
+  // two operations apart. Without targetId in the key, these collapsed to the SAME canonical
+  // key, meaning an ironclad approval granted for a click on tab A could be silently consumed
+  // by the matching click on tab B, or a gated grant for A could cover B.
+  const unresolved = { sourceUrl: null, destinationUrl: null };
+  const tabA = canonicalOperation("browser", { action: "act", targetId: "tab-A", request: { kind: "click", ref: "e1" } }, unresolved);
+  const tabB = canonicalOperation("browser", { action: "act", targetId: "tab-B", request: { kind: "click", ref: "e1" } }, unresolved);
+  assert.notEqual(tabA.key, tabB.key, "two different tabs must never share an approval identity, even when nothing else resolvable differs between them");
+});
+
+test("canonicalOperation: the approval summary discloses which tab an operation targets (round-4 fix)", () => {
+  const unresolved = { sourceUrl: null, destinationUrl: null };
+  const { summary } = canonicalOperation("browser", { action: "act", targetId: "tab-42", request: { kind: "click", ref: "e1" } }, unresolved);
+  assert.match(summary, /tab-42/, "the operator must be able to see which concrete tab an approval covers, not just the action and an unresolved target");
+});
+
+test("canonicalOperation: targetId alone, with no url and no tracked cache, still distinguishes operations when the resolved URLs are themselves identical (round-4 fix)", () => {
+  // A subtler variant of the same gap: this time both calls DO resolve to the same sourceUrl
+  // (e.g. two different tabs that both happen to be sitting on the same site), which an
+  // attacker-adjacent scenario could produce deliberately. Even with identical resolved state,
+  // different tabs must still get different identities.
+  const sameSource = { sourceUrl: "https://chase.com/accounts", destinationUrl: null };
+  const tabA = canonicalOperation("browser", { action: "act", targetId: "tab-A", request: { kind: "click", ref: "transfer-button" } }, sameSource);
+  const tabB = canonicalOperation("browser", { action: "act", targetId: "tab-B", request: { kind: "click", ref: "transfer-button" } }, sameSource);
+  assert.notEqual(tabA.key, tabB.key, "identical resolved URLs on two different tabs must not produce the same approval identity");
 });
