@@ -81,30 +81,44 @@ export function looksLikeUrlOrHost(v: string): boolean {
   return BARE_HOST_RE.test(s);
 }
 
-// Resolves the one authoritative destination for a tool call -- NOT a generic recursive scan of
+// Resolves the authoritative destination(s) for a tool call -- NOT a generic recursive scan of
 // every string in params that happens to look like a URL. That approach let incidental URL-like
 // content (a form value, a typed label, an unrelated nested field) stand in for the real
-// destination, which could both wrongly match a domain rule that shouldn't apply, and -- more
-// dangerously -- mask the real tab target: if an incidental string elsewhere in params produced
-// a non-empty host set, the tracked-tab-URL fallback below was skipped entirely even when the
-// call was really acting on a different, protected tab.
+// destination, which could both wrongly match a domain rule that shouldn't apply, and mask the
+// real tab target.
 //
-// The rule here is tool-call-shape-aware instead:
-//   - A call that names an existing tab (`targetId` present) is ALWAYS resolved against that
-//     tab's own tracked URL, full stop -- nothing else in params can override or substitute for
-//     it, incidental URL-like content included. If the tab's URL isn't tracked yet, the
-//     destination is unresolved (fails closed, see below), not "whatever else was found."
-//   - A call with no targetId is a navigation/non-tab call; only its OWN top-level `url` field
-//     (the one real field browser "open" calls use) is treated as the destination -- never
-//     anything nested, and never arbitrary other top-level fields.
-export function resolveAuthoritativeUrl(p: Record<string, unknown>, sessionKey: string, tabUrls: Map<string, string>): string | null {
+// An earlier version of this function treated `targetId` presence as proof the call was a
+// same-page interaction, and in that case used ONLY the tab's tracked (pre-call) URL, ignoring
+// any `url` field on the same call entirely. That was itself a bypass: a navigation call CAN
+// legitimately carry both `targetId` (which existing tab to navigate) AND `url` (the new
+// destination) -- e.g. "navigate this open tab to chase.com". Resolving that call's destination
+// as the tab's OLD url (wherever it happened to be before) rather than the NEW url it's
+// navigating to meant a navigation into a protected domain could be silently waved through as
+// long as the tab started out somewhere unprotected.
+//
+// This resolves both pieces of context a call can carry, and a domain rule is checked against
+// EACH one that's present (the caller enforces the strictest applicable requirement -- if
+// either the source tab or the requested destination matches a protected domain, the rule
+// applies):
+//   - `destinationUrl`: this call's own top-level `url` field, when present and URL-shaped. This
+//     is always a real navigation target when it appears -- never inferred from anything nested,
+//     and never substituted with a tracked tab URL.
+//   - `sourceUrl`: the named tab's tracked (pre-call) URL, when `targetId` is present. This is
+//     the current-page context for an interaction that carries no url of its own (a click, a
+//     type), and is ALSO checked for a navigation that has a `targetId`, since the source page
+//     matters too (e.g. typing a destination into an address bar already on a protected page).
+// If a call has a `targetId` whose URL isn't tracked yet, and no explicit `url` of its own,
+// nothing is resolved (fails closed below), not "whatever else was found."
+export interface ResolvedUrls {
+  sourceUrl: string | null;
+  destinationUrl: string | null;
+}
+export function resolveAuthoritativeUrls(p: Record<string, unknown>, sessionKey: string, tabUrls: Map<string, string>): ResolvedUrls {
   const targetId = p.targetId;
-  if (typeof targetId === "string" && targetId) {
-    return tabUrls.get(`${sessionKey}|${targetId}`) ?? null;
-  }
+  const sourceUrl = typeof targetId === "string" && targetId ? (tabUrls.get(`${sessionKey}|${targetId}`) ?? null) : null;
   const url = p.url;
-  if (typeof url === "string" && looksLikeUrlOrHost(url)) return url.trim();
-  return null;
+  const destinationUrl = typeof url === "string" && looksLikeUrlOrHost(url) ? url.trim() : null;
+  return { sourceUrl, destinationUrl };
 }
 
 // Finds a tab's resulting URL from a browser tool call's result, after the fact -- the shape
@@ -133,7 +147,7 @@ export interface CanonicalOperation {
   key: string; // stable, used for the approval map -- never truncated
   summary: string; // human-readable, shown in the push notification
 }
-export function canonicalOperation(toolName: string, p: Record<string, unknown>, resolvedUrl: string | null): CanonicalOperation {
+export function canonicalOperation(toolName: string, p: Record<string, unknown>, resolved: ResolvedUrls): CanonicalOperation {
   const action = typeof p.action === "string" ? p.action : toolName;
   const request = p.request && typeof p.request === "object" ? (p.request as Record<string, unknown>) : null;
   const kind = request && typeof request.kind === "string" ? request.kind : null;
@@ -149,18 +163,28 @@ export function canonicalOperation(toolName: string, p: Record<string, unknown>,
     null;
   const command = typeof p.command === "string" ? p.command : null;
 
-  const keyParts = [toolName, action, kind ?? "", ref ?? "", resolvedUrl ?? "", enteredValue ?? "", command ?? ""];
+  // Both the source (current page) and destination (navigation target) are execution-relevant
+  // and must be part of the identity -- a navigation FROM a safe page TO a protected one is a
+  // materially different operation from one that stays on the safe page, even if every other
+  // field is identical.
+  const keyParts = [toolName, action, kind ?? "", ref ?? "", resolved.sourceUrl ?? "", resolved.destinationUrl ?? "", enteredValue ?? "", command ?? ""];
   // Hashed rather than concatenated raw: keeps the map key bounded regardless of how long an
   // entered value is, while still being a 1:1 function of every field above (no truncation
   // collisions -- unlike the old approach of slicing a single display string to 120 chars and
   // using THAT as the identity).
   const key = crypto.createHash("sha256").update(JSON.stringify(keyParts)).digest("hex");
 
-  const target = resolvedUrl || ref || "(unknown target)";
+  // The summary must show the real destination, never substitute the source page for it: if
+  // this call is navigating somewhere, that new destination is what the operator needs to see
+  // and approve, not wherever the tab happened to be a moment ago.
+  const target = resolved.destinationUrl || resolved.sourceUrl || ref || "(unknown target)";
   const summaryBits = [action];
   if (kind) summaryBits.push(kind);
   if (enteredValue) summaryBits.push(`entering "${enteredValue.slice(0, 80)}"`);
   summaryBits.push(`on ${target}`);
+  if (resolved.destinationUrl && resolved.sourceUrl && resolved.destinationUrl !== resolved.sourceUrl) {
+    summaryBits.push(`(navigating from ${resolved.sourceUrl})`);
+  }
   const summary = summaryBits.join(" ");
 
   return { key, summary };
@@ -351,31 +375,46 @@ export default definePluginEntry({
         const p = (event.params || {}) as Record<string, unknown>;
         const sessionKey = String(ctx.sessionKey || "?");
 
-        // Resolved once per call, not per rule: the one authoritative destination this call is
-        // acting against. For a call naming an existing tab (targetId present), this is ALWAYS
-        // that tab's own tracked URL -- never derived from anything else in params, so incidental
-        // URL-like content elsewhere (a form value, a typed label, an unrelated field) can never
-        // stand in for, or get confused with, the real target. For a navigation call (no
-        // targetId), it's that call's own top-level url field, and nothing else.
-        const resolvedUrl = resolveAuthoritativeUrl(p, sessionKey, tabUrls);
-        const resolvedHost = resolvedUrl ? hostOf(resolvedUrl) : null;
+        // Resolved once per call, not per rule: BOTH the source page (the named tab's tracked
+        // pre-call URL, if any) and the destination (this call's own top-level url field, if
+        // any). Checking only one of these let a navigation that carries both targetId and url
+        // bypass a domain rule entirely, by resolving the call against the tab's OLD url and
+        // never looking at the real navigation destination at all. Neither is derived from
+        // anything else in params -- incidental URL-like content elsewhere (a form value, a
+        // typed label, an unrelated field) can never stand in for, or get confused with, either
+        // real field.
+        const resolved = resolveAuthoritativeUrls(p, sessionKey, tabUrls);
+        const resolvedHosts = [resolved.sourceUrl, resolved.destinationUrl]
+          .map((u) => (u ? hostOf(u) : null))
+          .filter((h): h is string => h !== null);
         const hasTargetId = typeof p.targetId === "string" && p.targetId;
+        const hasUrl = typeof p.url === "string" && p.url;
 
         for (const rule of toolRules) {
           let matchedLabel: string | null = null;
 
           if (rule.domains && rule.domains.length) {
-            if (resolvedHost) {
-              matchedLabel = matchDomain(resolvedHost, rule.domains) ?? null;
-              if (!matchedLabel) continue; // this rule's domain list didn't match this call's real target
+            if (resolvedHosts.length > 0) {
+              // Strictest applicable requirement: if EITHER the source page or the navigation
+              // destination matches a protected domain, this rule applies -- a protected source
+              // page being navigated away from, and an unprotected source page being navigated
+              // INTO a protected destination, are both covered.
+              for (const h of resolvedHosts) {
+                const m = matchDomain(h, rule.domains);
+                if (m) {
+                  matchedLabel = m;
+                  break;
+                }
+              }
+              if (!matchedLabel) continue; // neither resolved URL matched this rule's domain list
             } else {
-              // The destination could not be resolved at all (no tracked URL for this tab, and
-              // no top-level url on this call). Fail closed rather than silently letting a
+              // Nothing could be resolved at all: no tracked URL for a named tab, and no
+              // top-level url on this call. Fail closed rather than silently letting a
               // domain-scoped rule be skipped just because this extraction couldn't find a
               // target -- an unresolved target on a protected tool is exactly the case a rule
               // like this exists to catch, not a reason to wave it through.
               log(
-                `UNRESOLVED-TARGET rule=${rule.tool}/${rule.tier} domains=${rule.domains.join(",")} hasTargetId=${Boolean(hasTargetId)} params=${JSON.stringify(p).slice(0, 200)}`,
+                `UNRESOLVED-TARGET rule=${rule.tool}/${rule.tier} domains=${rule.domains.join(",")} hasTargetId=${Boolean(hasTargetId)} hasUrl=${Boolean(hasUrl)} params=${JSON.stringify(p).slice(0, 200)}`,
               );
               matchedLabel = `unresolved target for ${rule.tool}`;
             }
@@ -391,7 +430,7 @@ export default definePluginEntry({
             matchedLabel = rule.tool; // unconditional: every call to this tool matches
           }
 
-          const { key: canonicalKey, summary } = canonicalOperation(event.toolName, p, resolvedUrl);
+          const { key: canonicalKey, summary } = canonicalOperation(event.toolName, p, resolved);
 
           if (rule.tier === "blocked") {
             log(`BLOCK ${matchedLabel} tool=${event.toolName} ${summary}`);

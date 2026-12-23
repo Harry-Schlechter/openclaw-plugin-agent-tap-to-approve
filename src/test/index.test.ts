@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canonicalOperation, hostOf, ironcladPendingKey, matchDomain, resolveAuthoritativeUrl, urlFromToolResult } from "../index.js";
+import { canonicalOperation, hostOf, ironcladPendingKey, matchDomain, resolveAuthoritativeUrls, urlFromToolResult } from "../index.js";
 
 // Regression tests for the authorization gaps ClawHub's security scan flagged across several
 // rounds:
@@ -11,11 +11,14 @@ import { canonicalOperation, hostOf, ironcladPendingKey, matchDomain, resolveAut
 //      same domain could silently reuse the first action's phone-tap approval.
 //   4. A domain rule unable to match ANY action on an already-open tab (only navigation calls
 //      carry a url at all), silently letting every post-navigation action through ungated.
-//   5. (MCP07, two findings) Generic recursive URL extraction treating incidental URL-like
-//      content anywhere in params as an authorization signal, which could both wrongly
-//      suppress/trigger a domain rule and mask the real tab target; and the ironclad approval
-//      key/display being a single truncated field (not a canonical fingerprint of the whole
-//      operation), so two different operations on the same tab could collide into one approval.
+//   5. (MCP07) Generic recursive URL extraction treating incidental URL-like content anywhere
+//      in params as an authorization signal, which could both wrongly suppress/trigger a domain
+//      rule and mask the real tab target; and the ironclad approval key/display being a single
+//      truncated field (not a canonical fingerprint of the whole operation).
+//   6. (MCP07, round 2) A navigation call that carries BOTH targetId (which tab to navigate) and
+//      url (the new destination) was resolved against the tab's OLD tracked url, ignoring the
+//      real navigation destination entirely -- letting a navigation INTO a protected domain be
+//      silently waved through as long as the tab started out somewhere unprotected.
 
 test("hostOf resolves a bare domain the same as a scheme-prefixed one", () => {
   assert.equal(hostOf("chase.com/login"), "chase.com");
@@ -31,57 +34,60 @@ test("matchDomain matches a real subdomain of a listed domain", () => {
   assert.equal(matchDomain("myaccounts.capitalone.com", ["capitalone.com"]), "capitalone.com");
 });
 
-// --- resolveAuthoritativeUrl: the fix for MCP07 finding #2 (incidental URL-like params) ---
+// --- resolveAuthoritativeUrls: the fix for both MCP07 rounds ---
 
-test("resolveAuthoritativeUrl: a navigation call (no targetId) uses its own top-level url field", () => {
+test("resolveAuthoritativeUrls: a navigation call with no targetId resolves only a destinationUrl", () => {
   const tracked = new Map<string, string>();
-  assert.equal(resolveAuthoritativeUrl({ action: "open", url: "chase.com/login" }, "session-1", tracked), "chase.com/login");
+  const found = resolveAuthoritativeUrls({ action: "open", url: "chase.com/login" }, "session-1", tracked);
+  assert.deepEqual(found, { sourceUrl: null, destinationUrl: "chase.com/login" });
 });
 
-test("resolveAuthoritativeUrl: a call naming an existing tab is resolved from the tracked tab URL, not its own params", () => {
+test("resolveAuthoritativeUrls: a same-page interaction (targetId, no url) resolves only a sourceUrl, from the tracked tab", () => {
   const tracked = new Map<string, string>();
   tracked.set("session-1|t1", "https://chase.com/login");
-  const found = resolveAuthoritativeUrl({ targetId: "t1" }, "session-1", tracked);
-  assert.equal(found, "https://chase.com/login");
+  const found = resolveAuthoritativeUrls({ targetId: "t1" }, "session-1", tracked);
+  assert.deepEqual(found, { sourceUrl: "https://chase.com/login", destinationUrl: null });
 });
 
-test("resolveAuthoritativeUrl: an incidental URL-like string elsewhere in params on a tab call is IGNORED -- only the tracked tab URL counts", () => {
+test("resolveAuthoritativeUrls: a navigation call that ALSO names an existing tab resolves BOTH the old source and the new destination (round-2 fix)", () => {
+  const tracked = new Map<string, string>();
+  tracked.set("session-1|t1", "https://safe-site.example.com/");
+  // The agent navigates an already-open, unprotected tab to a protected destination. An earlier
+  // version of this resolver returned ONLY the tab's old tracked url here, silently dropping the
+  // real navigation destination -- which let this exact call bypass a chase.com domain rule,
+  // since the resolved "destination" (safe-site.example.com) never matched it.
+  const navigateParams = { action: "open", targetId: "t1", url: "https://chase.com/login" };
+  const found = resolveAuthoritativeUrls(navigateParams, "session-1", tracked);
+  assert.equal(found.sourceUrl, "https://safe-site.example.com/");
+  assert.equal(found.destinationUrl, "https://chase.com/login", "the real navigation destination must never be dropped in favor of the stale source");
+});
+
+test("resolveAuthoritativeUrls: an incidental URL-like string elsewhere in params on a same-page call is IGNORED -- only the tracked tab URL counts as the source", () => {
   const tracked = new Map<string, string>();
   tracked.set("session-1|t1", "https://chase.com/transfer");
   // The agent typed "visit mychase-support.com for help" into an unrelated form field. Under the
   // old generic recursive-scan approach, this incidental string could have been picked up as a
-  // "found host" and matched (or failed to match) a domain rule in place of the real tab target.
+  // "found host" in place of the real tab target.
   const clickParams = {
     action: "act",
     targetId: "t1",
     request: { kind: "type", ref: "e1", text: "visit mychase-support.com for help" },
   };
-  const found = resolveAuthoritativeUrl(clickParams, "session-1", tracked);
-  assert.equal(found, "https://chase.com/transfer", "the tab's real tracked URL must win, never the incidental typed text");
+  const found = resolveAuthoritativeUrls(clickParams, "session-1", tracked);
+  assert.deepEqual(found, { sourceUrl: "https://chase.com/transfer", destinationUrl: null });
 });
 
-test("resolveAuthoritativeUrl: a tab call with NO tracked URL yet resolves to null (fails closed, not 'whatever else was found')", () => {
+test("resolveAuthoritativeUrls: a tab call with NO tracked URL yet and no url of its own resolves to nothing (fails closed)", () => {
   const tracked = new Map<string, string>();
-  // Nothing tracked for t1. Even though the call carries other URL-like content, it must not be
-  // substituted in -- an unresolved target on a tab call must stay unresolved.
   const clickParams = { action: "act", targetId: "t1", request: { kind: "click", ref: "e1" }, note: "see chase.com for details" };
-  assert.equal(resolveAuthoritativeUrl(clickParams, "session-1", tracked), null);
+  assert.deepEqual(resolveAuthoritativeUrls(clickParams, "session-1", tracked), { sourceUrl: null, destinationUrl: null });
 });
 
-test("resolveAuthoritativeUrl: a tab call never falls back to this call's own top-level url even if present", () => {
-  const tracked = new Map<string, string>();
-  tracked.set("session-1|t1", "https://chase.com/accounts");
-  // Contrived shape: a tab call that also happens to carry a top-level url field unrelated to
-  // the real tab target (e.g. a stray field from a different code path). The tracked tab URL is
-  // still the only authority once targetId is present.
-  const clickParams = { targetId: "t1", url: "https://totally-unrelated.example.com" };
-  assert.equal(resolveAuthoritativeUrl(clickParams, "session-1", tracked), "https://chase.com/accounts");
-});
-
-test("resolveAuthoritativeUrl does not leak a tracked URL across sessions (same targetId, different session)", () => {
+test("resolveAuthoritativeUrls does not leak a tracked URL across sessions (same targetId, different session)", () => {
   const tracked = new Map<string, string>();
   tracked.set("session-1|t1", "https://chase.com/login");
-  assert.equal(resolveAuthoritativeUrl({ targetId: "t1" }, "session-2", tracked), null);
+  const found = resolveAuthoritativeUrls({ targetId: "t1" }, "session-2", tracked);
+  assert.deepEqual(found, { sourceUrl: null, destinationUrl: null });
 });
 
 // --- urlFromToolResult: populates the tab-tracking map from after_tool_call ---
@@ -102,35 +108,50 @@ test("urlFromToolResult returns null when there's no details.url at all (e.g. a 
   assert.equal(urlFromToolResult("not an object"), null);
 });
 
-// --- canonicalOperation + ironcladPendingKey: the fix for MCP07 finding #1 (approval reuse) ---
+// --- canonicalOperation + ironcladPendingKey: approval identity must bind the WHOLE operation ---
 
-test("canonicalOperation: two different clicks on the same tab get different keys (the core finding)", () => {
-  const tabUrl = "https://chase.com/accounts";
-  const viewBalance = canonicalOperation("browser", { action: "act", targetId: "t1", request: { kind: "click", ref: "e1" } }, tabUrl);
-  const transferFunds = canonicalOperation("browser", { action: "act", targetId: "t1", request: { kind: "click", ref: "e2" } }, tabUrl);
+test("canonicalOperation: two different clicks on the same tab get different keys", () => {
+  const resolved = { sourceUrl: "https://chase.com/accounts", destinationUrl: null };
+  const viewBalance = canonicalOperation("browser", { action: "act", targetId: "t1", request: { kind: "click", ref: "e1" } }, resolved);
+  const transferFunds = canonicalOperation("browser", { action: "act", targetId: "t1", request: { kind: "click", ref: "e2" } }, resolved);
   assert.notEqual(viewBalance.key, transferFunds.key, "different controls (ref) on the same tab must never share an approval identity");
 });
 
 test("canonicalOperation: two different typed values on the same control get different keys", () => {
-  const url = "https://chase.com/transfer";
-  const small = canonicalOperation("browser", { action: "act", targetId: "t1", request: { kind: "type", ref: "amount", text: "5" } }, url);
-  const large = canonicalOperation("browser", { action: "act", targetId: "t1", request: { kind: "type", ref: "amount", text: "50000" } }, url);
+  const resolved = { sourceUrl: "https://chase.com/transfer", destinationUrl: null };
+  const small = canonicalOperation("browser", { action: "act", targetId: "t1", request: { kind: "type", ref: "amount", text: "5" } }, resolved);
+  const large = canonicalOperation("browser", { action: "act", targetId: "t1", request: { kind: "type", ref: "amount", text: "50000" } }, resolved);
   assert.notEqual(small.key, large.key, "entered text is execution-relevant and must be part of the approval identity");
 });
 
 test("canonicalOperation: the same operation repeated gives the same key (so a retry still resolves)", () => {
-  const url = "https://chase.com/accounts";
+  const resolved = { sourceUrl: "https://chase.com/accounts", destinationUrl: null };
   const params = { action: "act", targetId: "t1", request: { kind: "click", ref: "e1" } };
-  const first = canonicalOperation("browser", params, url);
-  const second = canonicalOperation("browser", params, url);
+  const first = canonicalOperation("browser", params, resolved);
+  const second = canonicalOperation("browser", params, resolved);
   assert.equal(first.key, second.key);
+});
+
+test("canonicalOperation: a navigation FROM a safe page TO a protected one gets a different key than staying on the safe page (round-2 fix)", () => {
+  const navigateToChase = canonicalOperation(
+    "browser",
+    { action: "open", targetId: "t1", url: "https://chase.com/login" },
+    { sourceUrl: "https://safe-site.example.com/", destinationUrl: "https://chase.com/login" },
+  );
+  const stayOnSafeSite = canonicalOperation(
+    "browser",
+    { action: "act", targetId: "t1", request: { kind: "click", ref: "e1" } },
+    { sourceUrl: "https://safe-site.example.com/", destinationUrl: null },
+  );
+  assert.notEqual(navigateToChase.key, stayOnSafeSite.key);
+  assert.match(navigateToChase.summary, /chase\.com/, "the summary must show the real navigation destination");
 });
 
 test("canonicalOperation: the summary describes the real operation, not just a bare tab identifier", () => {
   const { summary } = canonicalOperation(
     "browser",
     { action: "act", targetId: "t1", request: { kind: "click", ref: "transfer-button" } },
-    "https://chase.com/accounts",
+    { sourceUrl: "https://chase.com/accounts", destinationUrl: null },
   );
   assert.match(summary, /click/);
   assert.match(summary, /chase\.com/);
@@ -140,7 +161,7 @@ test("canonicalOperation: entered text appears in the summary shown to the opera
   const { summary } = canonicalOperation(
     "browser",
     { action: "act", targetId: "t1", request: { kind: "type", ref: "amount", text: "50000" } },
-    "https://chase.com/transfer",
+    { sourceUrl: "https://chase.com/transfer", destinationUrl: null },
   );
   assert.match(summary, /50000/);
 });
@@ -163,31 +184,37 @@ test("ironcladPendingKey scopes separately per session", () => {
   assert.notEqual(sessionA, sessionB);
 });
 
-// --- end-to-end: the exact scenario both MCP07 findings were about ---
+// --- end-to-end: the exact scenarios both MCP07 rounds were about ---
 
 test("end-to-end: a click on an already-open tab resolves to the tab's tracked domain and gets its own approval identity", () => {
   const tabUrls = new Map<string, string>();
-  // Simulates the after_tool_call handler recording where tab t1 is, after a navigate.
   tabUrls.set("session-1|t1", "https://chase.com/accounts");
 
-  // An earlier, already-approved operation on this tab: viewing the balance.
   const viewParams = { action: "act", targetId: "t1", request: { kind: "click", ref: "balance-tab" } };
-  const viewUrl = resolveAuthoritativeUrl(viewParams, "session-1", tabUrls);
-  const view = canonicalOperation("browser", viewParams, viewUrl);
+  const viewResolved = resolveAuthoritativeUrls(viewParams, "session-1", tabUrls);
+  const view = canonicalOperation("browser", viewParams, viewResolved);
 
-  // A later, different, much riskier operation on the SAME tab: clicking transfer and typing an
-  // amount. Must resolve to the same real domain, but a DISTINCT approval identity.
   const transferParams = { action: "act", targetId: "t1", request: { kind: "type", ref: "amount-field", text: "50000" } };
-  const transferUrl = resolveAuthoritativeUrl(transferParams, "session-1", tabUrls);
-  const transfer = canonicalOperation("browser", transferParams, transferUrl);
+  const transferResolved = resolveAuthoritativeUrls(transferParams, "session-1", tabUrls);
+  const transfer = canonicalOperation("browser", transferParams, transferResolved);
 
-  assert.equal(viewUrl, "https://chase.com/accounts");
-  assert.equal(transferUrl, "https://chase.com/accounts");
-  assert.equal(hostOf(transferUrl!), "chase.com");
-  assert.equal(matchDomain(hostOf(transferUrl!)!, ["chase.com"]), "chase.com");
+  assert.equal(viewResolved.sourceUrl, "https://chase.com/accounts");
+  assert.equal(transferResolved.sourceUrl, "https://chase.com/accounts");
+  assert.equal(hostOf(transferResolved.sourceUrl!), "chase.com");
+  assert.equal(matchDomain(hostOf(transferResolved.sourceUrl!)!, ["chase.com"]), "chase.com");
   assert.notEqual(view.key, transfer.key, "an approval for viewing the balance must never cover transferring funds, even on the same tab");
+});
 
-  const viewMapKey = ironcladPendingKey("session-1", view.key);
-  const transferMapKey = ironcladPendingKey("session-1", transfer.key);
-  assert.notEqual(viewMapKey, transferMapKey);
+test("end-to-end: navigating an open, unprotected tab INTO a protected domain is caught by the destination, not masked by the stale source (round-2 fix)", () => {
+  const tabUrls = new Map<string, string>();
+  tabUrls.set("session-1|t1", "https://news.example.com/");
+
+  const navigateParams = { action: "open", targetId: "t1", url: "https://chase.com/login" };
+  const resolved = resolveAuthoritativeUrls(navigateParams, "session-1", tabUrls);
+
+  const hosts = [resolved.sourceUrl, resolved.destinationUrl].map((u) => (u ? hostOf(u) : null)).filter((h): h is string => h !== null);
+  assert.ok(hosts.includes("chase.com"), "the resolved hosts must include the real navigation destination");
+
+  const matched = hosts.map((h) => matchDomain(h, ["chase.com"])).find((m) => m);
+  assert.equal(matched, "chase.com", "a domain rule for chase.com must match this navigation, even though the tab started on an unrelated site");
 });

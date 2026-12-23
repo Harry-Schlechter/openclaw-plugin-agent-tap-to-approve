@@ -2,7 +2,7 @@
   "id": "agent-tap-to-approve",
   "name": "Agent Tap to Approve",
   "description": "Gate specific tool calls (optionally by domain) behind a real human tapping a push notification on their phone. The agent cannot approve its own gated actions -- approval requires a tap on a channel the agent process never touches.",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "categories": ["security"],
   "activation": { "onStartup": true },
   "configSchema": {
@@ -48,7 +48,7 @@
             "domains": {
               "type": "array",
               "items": { "type": "string" },
-              "description": "If set, this rule only applies when the call's authoritative destination -- its own url param for a navigation call, or the current tab's own tracked URL for a call naming an existing tab (never anything else found elsewhere in params) -- matches one of these domains (subdomains match too). A call this plugin cannot resolve a destination for fails closed (treated as matching) rather than being skipped. If omitted, the rule applies to every call to this tool name, unconditionally."
+              "description": "If set, this rule only applies when EITHER the call's own url param (its navigation destination, when present) OR the current tab's tracked URL (its source page, for a call naming an existing tab) matches one of these domains (subdomains match too) -- never anything else found elsewhere in params. Both are checked, not just one, so a navigation that both leaves a protected page and/or arrives at one is caught either way. A call this plugin cannot resolve either URL for fails closed (treated as matching) rather than being skipped. If omitted, the rule applies to every call to this tool name, unconditionally."
             },
             "blockCommandPattern": {
               "type": "string",
