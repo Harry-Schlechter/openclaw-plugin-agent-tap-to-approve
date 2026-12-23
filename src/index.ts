@@ -61,6 +61,20 @@ export const hostOf = (u: string): string | null => {
 export const normDomain = (d: string) => d.trim().toLowerCase().replace(/^\*?\.?/, "");
 export const matchDomain = (host: string, list: string[]) => list.find((d) => host === normDomain(d) || host.endsWith(`.${normDomain(d)}`));
 
+// JSON.stringify with object keys sorted at every level, so logically identical params produce
+// an identical string regardless of what order a caller happened to build the object in.
+// node:crypto's hash has no notion of "equivalent object" -- it hashes exact bytes -- so without
+// this, two calls that are the same operation in every way that matters could still get
+// different approval identities (or, the real risk, the reverse: a caller could construct the
+// same logical params in a different key order specifically to probe whether that changes the
+// identity at all, which it must not).
+export function stableStringify(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
+  const keys = Object.keys(v as Record<string, unknown>).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify((v as Record<string, unknown>)[k])}`).join(",")}}`;
+}
+
 // Keyed on a canonical fingerprint of the WHOLE operation (see canonicalOperation below), not
 // just session+domain and not a single truncated display field -- otherwise a second, different
 // action on the same domain/tab (e.g. a "transfer funds" click fired while an earlier "open"
@@ -162,26 +176,23 @@ export function canonicalOperation(toolName: string, p: Record<string, unknown>,
     (request && typeof request.value === "string" && request.value) ||
     null;
   const command = typeof p.command === "string" ? p.command : null;
-  // The browser tab this call targets, when there is one. Omitting this let two calls aimed at
-  // DIFFERENT tabs collapse to the identical approval identity whenever every other field
-  // happened to coincide -- most concretely, two tabs that are both untracked (no cached URL
-  // yet) and carry no url of their own resolve to the exact same "(unknown target)" summary and
-  // empty sourceUrl/destinationUrl, meaning an ironclad approval for an action on tab A could be
-  // silently consumed by a different action on tab B, or a gated grant for tab A could cover
-  // tab B. targetId is part of the operation's identity regardless of whether either resolved
-  // URL also differs, since it names the concrete object the action executes against.
   const targetId = typeof p.targetId === "string" ? p.targetId : null;
 
-  // Both the source (current page) and destination (navigation target) are execution-relevant
-  // and must be part of the identity -- a navigation FROM a safe page TO a protected one is a
-  // materially different operation from one that stays on the safe page, even if every other
-  // field is identical.
-  const keyParts = [toolName, action, kind ?? "", ref ?? "", targetId ?? "", resolved.sourceUrl ?? "", resolved.destinationUrl ?? "", enteredValue ?? "", command ?? ""];
-  // Hashed rather than concatenated raw: keeps the map key bounded regardless of how long an
-  // entered value is, while still being a 1:1 function of every field above (no truncation
-  // collisions -- unlike the old approach of slicing a single display string to 120 chars and
-  // using THAT as the identity).
-  const key = crypto.createHash("sha256").update(JSON.stringify(keyParts)).digest("hex");
+  // The identity is a hash of toolName + the ENTIRE raw params object (stably stringified, see
+  // stableStringify) + both resolved URLs -- not a hand-picked list of fields this plugin's
+  // author anticipated. An earlier version of this key only included a fixed subset (action,
+  // kind, ref, targetId, the resolved URLs, entered text, command): any execution-relevant
+  // field outside that subset -- a tool-specific param this plugin's rules don't otherwise
+  // inspect, e.g. a hypothetical request.fn on some browser tool -- could change between two
+  // calls without changing the key at all, letting an approval for one operation silently cover
+  // a materially different one. Hashing the whole params object closes that for good: ANY
+  // change to ANY field changes the key, with no need to keep enumerating fields as new tools
+  // or params get added. resolved.sourceUrl/destinationUrl are included separately since they
+  // are DERIVED (from the tab cache / host lookup), not literally present in p.
+  const key = crypto
+    .createHash("sha256")
+    .update(stableStringify({ toolName, params: p, sourceUrl: resolved.sourceUrl, destinationUrl: resolved.destinationUrl }))
+    .digest("hex");
 
   // The summary must show the real destination, never substitute the source page for it: if
   // this call is navigating somewhere, that new destination is what the operator needs to see
