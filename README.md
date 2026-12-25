@@ -83,6 +83,26 @@ threat model can't tolerate this residual gap, don't rely on a domain-scoped rul
 `ironclad`-tier protection of a browser tool — pair it with a rule that gates the *entire* tool,
 or review the log for `CACHE-ONLY NON-MATCH` lines regularly.
 
+## Future direction: gate by action, not just by domain
+
+Domain-scoped rules answer "is this tab on a protected site" — a question about *location*,
+which is exactly what makes the gap above unavoidable: location can go stale the instant a page
+navigates itself, with no tool call to observe it.
+
+Most real risk isn't "being on chase.com" at all — it's a specific *action* taken once there:
+signing in, confirming a transfer, submitting a checkout. Browsing a protected site, reading a
+balance, scrolling a page are all the same site and carry none of that risk. A rule that matched
+on the *action* itself — a form submission to a `/transfer`-shaped path, a click on a ref/label
+that looks like "Confirm Payment" or "Place Order", a request body carrying an amount field —
+wouldn't depend on tracking where a tab has been at all, so a page-initiated navigation the
+plugin never observed couldn't create a silent gap the way it can for a domain rule today.
+
+This would be a new rule shape (something like `actionPattern` alongside today's `domains` and
+`blockCommandPattern`), not a patch to the existing domain matcher — and it only replaces the
+*risk model*, not the enforcement mechanism (ironclad/gated/blocked tiers, the phone-tap flow,
+the canonical-operation binding) that already works today. Not yet built; noted here as the
+real fix for this whole class of finding, for whoever picks this up next (including future me).
+
 ## Development
 
 ```bash
