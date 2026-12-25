@@ -200,11 +200,23 @@ export function canonicalOperation(toolName: string, p: Record<string, unknown>,
   // command for an exec-style call -- command is part of the approval KEY (above) but was
   // previously left out of the operator-facing summary entirely, meaning the phone/chat prompt
   // never disclosed the one field that most determines whether an exec call is safe.
+  //
+  // Security-critical values (entered text, exec commands) are shown in FULL, never silently
+  // truncated: a truncated display let an operator approve based on a prefix that looked benign
+  // while the full value (the part that actually executes) differed -- e.g. approving
+  // "entering "5" ... [120 safe-looking chars]" when the real typed value went on to append a
+  // large transfer amount past the cutoff. If a value is unusually long, that itself is disclosed
+  // (so the operator knows there's more to it) rather than hidden by a hard slice.
+  const disclose = (label: string, value: string) => {
+    const LONG_VALUE_WARNING_LENGTH = 300;
+    const suffix = value.length > LONG_VALUE_WARNING_LENGTH ? ` [${value.length} chars total]` : "";
+    return `${label} "${value}"${suffix}`;
+  };
   const target = resolved.destinationUrl || resolved.sourceUrl || ref || "(unknown target)";
   const summaryBits = [action];
   if (kind) summaryBits.push(kind);
-  if (enteredValue) summaryBits.push(`entering "${enteredValue.slice(0, 80)}"`);
-  if (command) summaryBits.push(`running "${command.slice(0, 160)}"`);
+  if (enteredValue) summaryBits.push(disclose("entering", enteredValue));
+  if (command) summaryBits.push(disclose("running", command));
   summaryBits.push(`on ${target}`);
   if (resolved.destinationUrl && resolved.sourceUrl && resolved.destinationUrl !== resolved.sourceUrl) {
     summaryBits.push(`(navigating from ${resolved.sourceUrl})`);
