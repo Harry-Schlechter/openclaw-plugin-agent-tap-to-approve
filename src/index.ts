@@ -30,6 +30,13 @@ interface Rule {
   tier: Tier;
   domains?: string[];
   blockCommandPattern?: string;
+  // Matches the ROLE and ACCESSIBLE NAME of the element a browser `act` call targets (e.g.
+  // "button Confirm Transfer"), not the domain it's on -- gates by what the call actually DOES
+  // (sign in, transfer, check out) rather than where it happens, so it isn't vulnerable to the
+  // page-location staleness that affects `domains` (see the README's "Known limit" section).
+  // May be combined with `domains` on the same rule (both must match: on a protected domain AND
+  // the action looks like one of the listed kinds), or used alone (matches anywhere, any site).
+  actionPattern?: string;
 }
 
 interface IroncladConfig {
@@ -150,6 +157,26 @@ export function urlFromToolResult(result: unknown): string | null {
   return null;
 }
 
+// Extracts { ref -> {role, name} } from a browser tool result carrying a snapshot -- the shape
+// returned by both `browser snapshot` and `browser navigate` (which inlines a snapshot of the
+// page it lands on), confirmed in practice: `{ refs: { "e1": { role: "link", name: "Learn
+// more", backendDOMNodeId: 15 } } }`. This is the SAME ref format `act` calls use in
+// `request.ref`, so a ref captured from a snapshot/navigate result can be looked up when a later
+// `act` call on the same tab targets it.
+export function refInfoFromToolResult(result: unknown): Record<string, { role: string; name: string }> | null {
+  if (result == null || typeof result !== "object") return null;
+  const refs = (result as Record<string, unknown>).refs;
+  if (refs == null || typeof refs !== "object") return null;
+  const out: Record<string, { role: string; name: string }> = {};
+  for (const [ref, info] of Object.entries(refs as Record<string, unknown>)) {
+    if (info == null || typeof info !== "object") continue;
+    const role = (info as Record<string, unknown>).role;
+    const name = (info as Record<string, unknown>).name;
+    if (typeof role === "string" && typeof name === "string") out[ref] = { role, name };
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 // Canonical identity of an operation, used both as the ironclad approval key AND as the
 // human-readable summary sent in the push notification -- the same data drives both, so the
 // approval can never be bound to a looser identity than what the operator actually saw. Includes
@@ -257,6 +284,14 @@ export default definePluginEntry({
     // url of its own -- a click, a type, a scroll -- can still be checked against where that
     // tab actually is, instead of silently matching no domain rule at all.
     const tabUrls = new Map<string, string>();
+
+    // `${sessionKey}|${targetId}|${ref}` -> {role, name} for that element, as of the most recent
+    // snapshot/navigate result on that tab. Backs actionPattern matching: an `act` call carries
+    // only a bare ref (e.g. "e1"), not what that ref actually IS, so without this cache
+    // actionPattern would have nothing to match against. Same staleness caveat as tabUrls: a
+    // page-initiated DOM change between snapshot and act is not observed, but see the "Future
+    // direction" README section for why this is a lower-stakes staleness than the URL cache.
+    const refInfo = new Map<string, { role: string; name: string }>();
 
     // --- ironclad setup (only matters if at least one rule uses tier "ironclad") ---
     const ic = cfg.ironclad ?? {};
@@ -410,9 +445,21 @@ export default definePluginEntry({
       const url = urlFromToolResult(event.result);
       if (!url) {
         tabUrls.delete(mapKey);
-        return;
+      } else {
+        tabUrls.set(mapKey, url);
       }
-      tabUrls.set(mapKey, url);
+
+      // A fresh snapshot/navigate result replaces this tab's ENTIRE ref table, not just adds to
+      // it -- refs from the previous page are no longer valid once the page has changed, and
+      // leaving them in place could let a stale ref's old {role, name} wrongly back an
+      // actionPattern match (or non-match) for a ref that means something different now.
+      for (const key of refInfo.keys()) {
+        if (key.startsWith(`${mapKey}|`)) refInfo.delete(key);
+      }
+      const refs = refInfoFromToolResult(event.result);
+      if (refs) {
+        for (const [ref, info] of Object.entries(refs)) refInfo.set(`${mapKey}|${ref}`, info);
+      }
     });
 
     api.on(
@@ -520,9 +567,44 @@ export default definePluginEntry({
             const haystack = JSON.stringify(p);
             if (!new RegExp(rule.blockCommandPattern).test(haystack)) continue;
             matchedLabel = rule.tool;
-          } else {
+          } else if (!rule.actionPattern) {
             matchedLabel = rule.tool; // unconditional: every call to this tool matches
           }
+
+          // actionPattern gates on WHAT the call does (the clicked/typed element's role +
+          // accessible name), not WHERE -- combines with domains above via AND (both must
+          // match) when a rule specifies both, or stands alone (matchedLabel is still unset at
+          // this point in that case, so it's the only thing deciding whether this rule applies).
+          if (rule.actionPattern) {
+            const ref = typeof (p.request as Record<string, unknown> | undefined)?.ref === "string" ? (p.request as Record<string, unknown>).ref as string : null;
+            const sessionTargetId = typeof p.targetId === "string" ? p.targetId : null;
+            const info = ref && sessionTargetId ? refInfo.get(`${sessionKey}|${sessionTargetId}|${ref}`) : undefined;
+            if (info) {
+              const re = new RegExp(rule.actionPattern, "i");
+              if (!re.test(`${info.role} ${info.name}`)) {
+                // A domain match already fired above (matchedLabel set) but the action itself
+                // doesn't look like one of the listed kinds -- the AND requirement fails, so
+                // this rule does not apply to this call, same as a plain domain non-match.
+                continue;
+              }
+              if (!matchedLabel) matchedLabel = `${info.role} "${info.name}"`;
+            } else {
+              // Same posture as the domain cache's CACHE-ONLY NON-MATCH: the ref's role/name
+              // can't be resolved (no snapshot seen yet for this tab, a stale/unknown ref, or
+              // this call has no ref at all), so there's nothing to test actionPattern against.
+              // Logged for forensic visibility, then let through rather than failing closed --
+              // consistent with the domain cache's accepted tradeoff, not a stricter rule here.
+              log(
+                `ACTION-UNRESOLVED rule=${rule.tool}/${rule.tier} actionPattern=${rule.actionPattern} ref=${String(ref ?? "?")} targetId=${String(sessionTargetId ?? "?")} -- letting this through ungated, no cached role/name for this ref`,
+              );
+              if (!matchedLabel) continue; // no domain match to fall back on either -- skip this rule
+            }
+          }
+
+          // Every branch above either sets matchedLabel or `continue`s -- this should be
+          // unreachable, but guards against a future branch silently falling through unset
+          // rather than letting a null label reach an approval prompt.
+          if (!matchedLabel) continue;
 
           const { key: canonicalKey, summary } = canonicalOperation(event.toolName, p, resolved);
 

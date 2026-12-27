@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canonicalOperation, hostOf, ironcladPendingKey, matchDomain, resolveAuthoritativeUrls, stableStringify, urlFromToolResult } from "../index.js";
+import { canonicalOperation, hostOf, ironcladPendingKey, matchDomain, refInfoFromToolResult, resolveAuthoritativeUrls, stableStringify, urlFromToolResult } from "../index.js";
 
 // Regression tests for the authorization gaps ClawHub's security scan flagged across several
 // rounds:
@@ -50,6 +50,13 @@ import { canonicalOperation, hostOf, ironcladPendingKey, matchDomain, resolveAut
 //       "Known limit: a domain rule can't see a page-initiated navigation" for why no amount of
 //       caching logic can close it, and why failing closed there would mean re-prompting on
 //       nearly every click on every open tab rather than just near genuinely protected domains.)
+//   11. New capability (not a fix): actionPattern rules gate by WHAT a browser action does (an
+//       element's role + accessible name, e.g. "button Confirm Transfer"), not WHERE it happens
+//       -- sidesteps the domain cache's page-location staleness entirely, since it isn't about
+//       location at all. Backed by a new refInfo cache (ref -> {role, name}), populated from the
+//       `refs` field on any snapshot/navigate result, keyed per tab and fully replaced (not
+//       merged) on every fresh snapshot so a stale ref from a previous page can never linger.
+//       Combines with `domains` via AND when a rule specifies both; stands alone otherwise.
 
 test("hostOf resolves a bare domain the same as a scheme-prefixed one", () => {
   assert.equal(hostOf("chase.com/login"), "chase.com");
@@ -137,6 +144,43 @@ test("urlFromToolResult returns null when there's no details.url at all (e.g. a 
   assert.equal(urlFromToolResult({ details: { ok: true } }), null);
   assert.equal(urlFromToolResult(null), null);
   assert.equal(urlFromToolResult("not an object"), null);
+});
+
+// --- refInfoFromToolResult: backs actionPattern matching (round-7 addition) ---
+
+test("refInfoFromToolResult reads role+name out of a real snapshot result shape", () => {
+  const result = {
+    ok: true,
+    format: "ai",
+    snapshot: '- link "Learn more" [ref=e1]',
+    refs: { e1: { role: "link", name: "Learn more", backendDOMNodeId: 15 } },
+  };
+  assert.deepEqual(refInfoFromToolResult(result), { e1: { role: "link", name: "Learn more" } });
+});
+
+test("refInfoFromToolResult reads multiple refs out of the same snapshot (e.g. a navigate result)", () => {
+  const result = {
+    refs: {
+      e1: { role: "button", name: "Confirm Transfer" },
+      e2: { role: "textbox", name: "Amount" },
+    },
+  };
+  assert.deepEqual(refInfoFromToolResult(result), {
+    e1: { role: "button", name: "Confirm Transfer" },
+    e2: { role: "textbox", name: "Amount" },
+  });
+});
+
+test("refInfoFromToolResult returns null when there's no refs field at all (e.g. a text/requests call)", () => {
+  assert.equal(refInfoFromToolResult({ ok: true }), null);
+  assert.equal(refInfoFromToolResult(null), null);
+  assert.equal(refInfoFromToolResult("not an object"), null);
+  assert.equal(refInfoFromToolResult({ refs: {} }), null, "an empty refs object has nothing to extract");
+});
+
+test("refInfoFromToolResult skips a malformed entry (missing role or name) rather than throwing or fabricating data", () => {
+  const result = { refs: { e1: { role: "button" }, e2: { role: "link", name: "OK" } } };
+  assert.deepEqual(refInfoFromToolResult(result), { e2: { role: "link", name: "OK" } });
 });
 
 // --- canonicalOperation + ironcladPendingKey: approval identity must bind the WHOLE operation ---

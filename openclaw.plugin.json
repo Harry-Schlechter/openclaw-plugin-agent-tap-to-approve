@@ -2,7 +2,7 @@
   "id": "agent-tap-to-approve",
   "name": "Agent Tap to Approve",
   "description": "Gate specific tool calls (optionally by domain) behind a real human tapping a push notification on their phone. The agent cannot approve its own gated actions -- approval requires a tap on a channel the agent process never touches.",
-  "version": "1.0.10",
+  "version": "1.1.0",
   "categories": ["security"],
   "activation": { "onStartup": true },
   "configSchema": {
@@ -53,6 +53,10 @@
             "blockCommandPattern": {
               "type": "string",
               "description": "For tools with no URL concept (e.g. \"exec\"): a regex (as a string) checked against the tool call's \"command\" param. Matching calls are handled per this rule's tier. Ignored if \"domains\" is set."
+            },
+            "actionPattern": {
+              "type": "string",
+              "description": "A regex (as a string, case-insensitive) checked against the role and accessible name of the element a browser \"act\" call targets (e.g. \"button Confirm Transfer\"), from the most recent snapshot of that tab. Gates by WHAT the action does, not WHERE it happens -- not vulnerable to the page-location staleness domain-only rules have. May be combined with \"domains\" on the same rule (both must match) or used alone (matches on any site). A ref whose role/name can't be resolved (no snapshot seen yet) is logged and let through, same accepted tradeoff as domain caching."
             }
           }
         }

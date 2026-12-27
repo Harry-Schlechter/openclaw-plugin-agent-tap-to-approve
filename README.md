@@ -45,7 +45,8 @@ Add to your OpenClaw config:
       "rules": [
         { "tool": "browser", "tier": "ironclad", "domains": ["chase.com", "citi.com", "venmo.com"] },
         { "tool": "browser", "tier": "gated", "domains": ["amazon.com", "airbnb.com", "expedia.com"] },
-        { "tool": "exec", "tier": "gated", "blockCommandPattern": "rm -rf|sudo " }
+        { "tool": "exec", "tier": "gated", "blockCommandPattern": "rm -rf|sudo " },
+        { "tool": "browser", "tier": "ironclad", "actionPattern": "transfer|withdraw|confirm payment|place order" }
       ]
     }
   }
@@ -54,6 +55,35 @@ Add to your OpenClaw config:
 
 See [`openclaw.plugin.json`](openclaw.plugin.json) for the full config schema, including ntfy/callback
 server options and the `approvalWindowMinutes` setting for the `gated` tier.
+
+## Gating by action, not just by domain
+
+`domains` gates by *where* a browser action happens — the tab's URL. `actionPattern` gates by
+*what the action actually is*: a regex tested against the clicked/typed element's accessible role
+and name (e.g. `"button Confirm Transfer"`), taken from the most recent snapshot of that tab.
+
+This matters because most of what happens on a protected site is low-risk (reading a balance,
+browsing a page) — the real risk is usually one specific action (confirming a transfer, submitting
+a checkout). An `actionPattern` rule can target just that, on any site:
+
+```json
+{ "tool": "browser", "tier": "ironclad", "actionPattern": "transfer|withdraw|wire" }
+```
+
+Combine it with `domains` on the same rule to require **both** — on a listed domain AND the
+action looks like one of the listed kinds:
+
+```json
+{ "tool": "browser", "tier": "ironclad", "domains": ["chase.com"], "actionPattern": "transfer|confirm" }
+```
+
+Unlike `domains`, `actionPattern` isn't vulnerable to the page-location staleness described below
+— it isn't about location at all. It has its own, much smaller staleness caveat: it matches
+against the *last snapshot* of the targeted element, so a click whose target's role/name genuinely
+changed since that snapshot (rare — the page would need to relabel that exact element without a
+new snapshot being taken) could be misjudged. When a ref's role/name can't be resolved at all (no
+snapshot seen yet, a stale ref), the plugin logs `ACTION-UNRESOLVED` and lets the call through —
+the same accepted tradeoff as the domain cache below, not a stricter rule here.
 
 ## Gate every path, not just the one you thought of first
 
@@ -82,26 +112,6 @@ incident is at least forensically visible after the fact, rather than leaving no
 threat model can't tolerate this residual gap, don't rely on a domain-scoped rule alone for
 `ironclad`-tier protection of a browser tool — pair it with a rule that gates the *entire* tool,
 or review the log for `CACHE-ONLY NON-MATCH` lines regularly.
-
-## Future direction: gate by action, not just by domain
-
-Domain-scoped rules answer "is this tab on a protected site" — a question about *location*,
-which is exactly what makes the gap above unavoidable: location can go stale the instant a page
-navigates itself, with no tool call to observe it.
-
-Most real risk isn't "being on chase.com" at all — it's a specific *action* taken once there:
-signing in, confirming a transfer, submitting a checkout. Browsing a protected site, reading a
-balance, scrolling a page are all the same site and carry none of that risk. A rule that matched
-on the *action* itself — a form submission to a `/transfer`-shaped path, a click on a ref/label
-that looks like "Confirm Payment" or "Place Order", a request body carrying an amount field —
-wouldn't depend on tracking where a tab has been at all, so a page-initiated navigation the
-plugin never observed couldn't create a silent gap the way it can for a domain rule today.
-
-This would be a new rule shape (something like `actionPattern` alongside today's `domains` and
-`blockCommandPattern`), not a patch to the existing domain matcher — and it only replaces the
-*risk model*, not the enforcement mechanism (ironclad/gated/blocked tiers, the phone-tap flow,
-the canonical-operation binding) that already works today. Not yet built; noted here as the
-real fix for this whole class of finding, for whoever picks this up next (including future me).
 
 ## Development
 
